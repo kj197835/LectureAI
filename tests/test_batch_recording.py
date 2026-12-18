@@ -152,15 +152,20 @@ def test_records_all_urls_in_order(env):
     assert summary["completed"] == 3
     assert browser.opened == urls
     assert recorder.starts == 3 and not recorder.active
-    for job in db.batch_jobs(batch_id):
+    folders = set()
+    for n, job in enumerate(db.batch_jobs(batch_id), 1):
         lec = db.get_lecture(job.lecture_id)
         assert lec.title.startswith("Title of")  # 제목 미입력 시 페이지 제목 사용
         [asset] = db.assets_for_lecture(lec.id)
         path = Path(asset.path)
-        assert path.exists() and path.parent.name == "source"
-        meta = json.loads((path.parent.parent / "metadata" / "lecture.json").read_text(encoding="utf-8"))
+        # 강의마다 폴더를 만들지 않고 프로젝트 폴더 바로 아래 '번호_제목' 파일로 저장
+        assert path.exists() and path.name.startswith(f"{n:03d}_Title of")
+        folders.add(path.parent)
+        assert [p.name for p in path.parent.iterdir() if p.is_dir()] == [".lectureai"]
+        meta = json.loads((path.parent / ".lectureai" / f"{path.stem}.json").read_text(encoding="utf-8"))
         assert meta["asset"]["sha256"] == asset.sha256
         assert meta["recording"]["end_reason"] == "video_ended"
+    assert len(folders) == 1
     assert list((settings.settings_dir / "reports").glob("batch_*.json"))
 
 

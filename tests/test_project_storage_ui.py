@@ -131,7 +131,7 @@ def test_project_specific_folder(win, tmp_path):
     assert Path(project.media_folder) == target
     collect_one(app, w)
     saved = Path(ctx.db.library()[0]["path"])
-    assert saved.parent.parent.parent == target  # <프로젝트 폴더>/<번호_제목>/source/original_video.mp4
+    assert saved.parent == target and saved.name.startswith("001_")  # <프로젝트 폴더>/001_제목.mp4
 
     # 이름을 바꿔도 직접 지정한 폴더는 그대로
     mp.setattr(ui.QInputDialog, "getText", staticmethod(lambda *a, **k: ("새 이름", True)))

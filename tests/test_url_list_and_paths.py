@@ -49,3 +49,21 @@ def test_move_never_overwrites(tmp_path):
     final = move_into_place(src, dest)
     assert final.name == "original_video_2.mkv"
     assert dest.read_text() == "old" and final.read_text() == "new"
+
+
+def test_lecture_file_is_numbered_in_folder(tmp_path):
+    from lecture_manager.storage.paths import lecture_file, metadata_path
+
+    f = lecture_file(tmp_path, 7, 'Setting Up: "Home" Studio', ".mp4")
+    assert f.parent == tmp_path and f.name == "007_Setting Up_ _Home_ Studio.mp4"
+    assert metadata_path(f) == tmp_path / ".lectureai" / "007_Setting Up_ _Home_ Studio.json"
+
+
+def test_metadata_path_finds_old_layout(tmp_path):
+    from lecture_manager.storage.paths import metadata_path
+
+    video = tmp_path / "5_강의" / "source" / "original_video.mp4"
+    old = tmp_path / "5_강의" / "metadata" / "lecture.json"
+    old.parent.mkdir(parents=True)
+    old.write_text("{}")
+    assert metadata_path(video) == old

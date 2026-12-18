@@ -64,3 +64,43 @@ def test_allowed_fullscreen_uses_real_fullscreen(tmp_path):
         assert ctl._page.evaluate("() => document.fullscreenElement") is None
     finally:
         ctl.close()
+
+
+@pytest.mark.skipif(os.name != "nt" or os.environ.get("QT_QPA_PLATFORM") == "offscreen", reason="Windows 실제 화면의 창 순서 확인")
+def test_recording_window_is_raised_above_other_windows(tmp_path):
+    """앱 창이나 다른 창이 앞에 있어도 녹화 Chrome 이 맨 앞으로 와야 OBS 가 영상을 녹화한다."""
+    import ctypes
+    import time
+    from ctypes import wintypes
+
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    def foreground_exe():
+        pid = wintypes.DWORD()
+        ctypes.windll.user32.GetWindowThreadProcessId(ctypes.windll.user32.GetForegroundWindow(), ctypes.byref(pid))
+        h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid.value)
+        buf, n = ctypes.create_unicode_buffer(260), wintypes.DWORD(260)
+        ctypes.windll.kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n))
+        ctypes.windll.kernel32.CloseHandle(h)
+        return Path(buf.value).name.lower()
+
+    def pump(app):
+        for _ in range(20):
+            app.processEvents()
+            time.sleep(0.05)
+
+    app = QApplication.instance() or QApplication([])
+    ctl = open_page(tmp_path, VIDEO)
+    blocker = QWidget()
+    try:
+        blocker.resize(1200, 800)
+        blocker.show(); blocker.raise_(); blocker.activateWindow()
+        pump(app)
+        assert foreground_exe() != "chrome.exe"
+        ctl.prepare_video(True)
+        pump(app)
+        assert foreground_exe() == "chrome.exe"
+        ctl.stop_video()
+    finally:
+        blocker.close()
+        ctl.close()

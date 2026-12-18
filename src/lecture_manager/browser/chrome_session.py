@@ -291,6 +291,7 @@ class PlaywrightChromeController:
 
     def prepare_video(self, fullscreen: bool) -> None:
         self._page.bring_to_front()
+        self._raise_window()
         if self._frame is not None:
             self._frame.evaluate(_PREPARE_JS, fullscreen)
             if fullscreen:
@@ -342,6 +343,29 @@ class PlaywrightChromeController:
             self._set_window_state("maximized" if IS_WINDOWS else "normal")
         except Exception as e:
             log.warning("Chrome 창 복원 실패: %s", type(e).__name__)
+
+    def _raise_window(self) -> None:
+        """녹화할 Chrome 창을 화면 맨 앞으로. bring_to_front 는 탭만 바꾸고 창은 다른 창(이 앱, 다른 Chrome) 뒤에
+        남을 수 있어, 그러면 OBS 는 앞에 있는 창을 녹화한다. 최소화했다가 되살리면 Windows 도 맨 앞으로 올린다."""
+        try:
+            state = self._window_bounds().get("windowState")
+            if state == "fullscreen":
+                self._set_window_state("normal")
+                state = "maximized"
+            self._set_window_state("minimized")
+            self._set_window_state("normal")
+            if state == "maximized" or IS_WINDOWS:
+                self._set_window_state("maximized")
+        except Exception as e:
+            log.warning("Chrome 창을 앞으로 가져오지 못했습니다: %s", type(e).__name__)
+
+    def _window_bounds(self) -> dict:
+        cdp = self._ctx.new_cdp_session(self._page)
+        try:
+            window = cdp.send("Browser.getWindowForTarget")["windowId"]
+            return cdp.send("Browser.getWindowBounds", {"windowId": window})["bounds"]
+        finally:
+            cdp.detach()
 
     def _set_window_state(self, state: str) -> None:
         cdp = self._ctx.new_cdp_session(self._page)

@@ -54,7 +54,7 @@ def test_one_session_and_file_per_lecture(env):
         [asset] = env[1].assets_for_lecture(job.lecture_id)
         file = Path(asset.path)
         assert file.read_bytes() == f"video-{n}".encode()
-        meta = json.loads((file.parent.parent / "metadata/lecture.json").read_text(encoding="utf-8"))
+        meta = json.loads((file.parent / ".lectureai" / f"{file.stem}.json").read_text(encoding="utf-8"))
         assert meta["job"]["job_id"] == job.id
         assert meta["recording"]["started_at"] <= meta["recording"]["ended_at"]
         [event] = items[n - 1]["recordings"]

@@ -171,7 +171,7 @@ def test_corrupt_not_promoted(env):
     runner.probe = MagicMock(side_effect=MediaValidationError("broken"))
     runner.run()
     assert not env[1].library() and statuses(env[1], bid) == [JobStatus.FAILED]
-    assert not list(env[0].projects_dir.rglob("original_video*"))
+    assert not [p for p in env[0].projects_dir.rglob("*") if p.is_file()]
     assert list(env[3].glob("*.mkv"))
 
 
@@ -269,7 +269,7 @@ def test_project_rename_updates_json(win):
     mp.setattr(ui.QInputDialog, "getText", lambda *a: ("수업", True))
     w._rename_project()
     video = Path(ctx.db.library()[0]["path"])
-    meta = video.parent.parent / "metadata" / "lecture.json"
+    meta = video.parent / ".lectureai" / f"{video.stem}.json"
     assert video.is_file() and "수업" in video.parts
     assert json.loads(meta.read_text(encoding="utf-8"))["asset"]["path"] == str(video)
 

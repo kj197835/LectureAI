@@ -43,7 +43,7 @@ from lecture_manager.platform_utils import keep_awake
 from lecture_manager.media.probe import MediaInfo, MediaValidationError, probe_media, sha256_file
 from lecture_manager.storage.db import Database
 from lecture_manager.storage.paths import (
-    ensure_lecture_dirs, file_in_use, free_space_mb, lecture_folder, move_into_place, project_dir, write_json,
+    file_in_use, free_space_mb, hide_folder, lecture_file, metadata_path, move_into_place, project_dir, write_json,
 )
 
 log = logging.getLogger(__name__)
@@ -453,11 +453,15 @@ class BatchRecordingRunner:
         return self._finalize(job, lecture, rec.raw_path, "obs_recording", {"recording": {
             "started_at": rec.started_at, "ended_at": rec.ended_at, "end_reason": rec.end_reason}})
 
-    def _destination(self, lecture: Lecture) -> Path:
+    def _project_folder(self, lecture: Lecture) -> Path:
         project = self.db.get_project(lecture.project_id)
-        parent = project_dir(self.settings.projects_dir, lecture.course or project.name, project.media_folder)
+        return project_dir(self.settings.projects_dir, lecture.course or project.name, project.media_folder)
+
+    def _destination(self, job: Job, lecture: Lecture, suffix: str) -> Path:
+        """녹화본은 프로젝트 폴더 바로 아래 파일로: 001_제목.mp4, 002_제목.mp4 … (목록 순서)"""
         try:
-            return lecture_folder(parent, lecture.id, lecture.title or f"lecture_{lecture.id}")
+            return lecture_file(self._project_folder(lecture), job.position + 1,
+                                lecture.title or f"lecture_{lecture.id}", suffix)
         except ValueError as e:
             raise _Fatal(str(e)) from e
 
@@ -467,7 +471,7 @@ class BatchRecordingRunner:
         else:
             need_media = (lecture.expected_duration or 3600) / 60 * self.settings.estimated_mb_per_minute
         need = need_media + self.settings.min_free_space_mb
-        free = free_space_mb(self._destination(lecture).parent)
+        free = free_space_mb(self._project_folder(lecture))
         if free < need:
             raise _NeedsUser(f"저장 공간 부족: 여유 {free:,.0f} MB, 필요 약 {need:,.0f} MB. 공간 확보 후 '재개'를 누르세요.")
 
@@ -627,17 +631,17 @@ class BatchRecordingRunner:
         self.cb.on_job_update(self.db.get_job(job.id))
 
     def _finalize(self, job: Job, lecture: Lecture, raw: Path, source_type: str, extra: dict) -> Path:
-        base = self._destination(lecture)
+        base = self._destination(job, lecture, raw.suffix.lower() or ".mkv")
         self._check_interrupt()
         info = self.probe(raw)
         digest = sha256_file(raw)
         self._check_interrupt()
         try:
-            dirs = ensure_lecture_dirs(base)
-            final = move_into_place(raw, dirs["source"] / f"original_video{raw.suffix.lower() or '.mkv'}")
+            base.parent.mkdir(parents=True, exist_ok=True)
+            final = move_into_place(raw, base)
         except OSError as e:
             hint = f" OBS 원본 위치를 확인하세요. {raw}" if source_type == "obs_recording" else ""
-            raise _Fatal(f"저장 폴더와 쓰기 권한을 확인하세요. {base} ({e}){hint}") from e
+            raise _Fatal(f"저장 폴더와 쓰기 권한을 확인하세요. {base.parent} ({e}){hint}") from e
         dupes = [a for a in self.db.find_assets_by_sha(digest)]
         asset = self.db.add_media_asset(lecture.id, str(final), source_type, info.size, info.duration,
                                         info.format, digest)
@@ -657,7 +661,10 @@ class BatchRecordingRunner:
             "warnings": warnings,
         }
         try:
-            write_json(dirs["metadata"] / "lecture.json", meta)
+            meta_file = metadata_path(final)
+            meta_file.parent.mkdir(parents=True, exist_ok=True)
+            hide_folder(meta_file.parent)
+            write_json(meta_file, meta)
         except OSError as e:
             raise _Fatal(f"영상은 보관함에 저장했지만 강의 정보 저장에 실패했습니다. {final} ({e})") from e
         for w in warnings:

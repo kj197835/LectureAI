@@ -62,6 +62,36 @@ def lecture_folder(parent: Path, lecture_id: int, title: str) -> Path:
     return parent / f"{lecture_id}_{name}"
 
 
+METADATA_DIR = ".lectureai"  # 영상 옆에 두는 강의 정보(JSON) 폴더 – 숨김 처리
+
+
+def lecture_file(parent: Path, number: int, title: str, suffix: str) -> Path:
+    """녹화본 파일: <프로젝트 폴더>/<번호 3자리>_<제목><확장자>. 폴더를 따로 만들지 않아 한눈에 찾을 수 있다."""
+    return parent / (lecture_folder(parent, f"{number:03d}", title).name + suffix)
+
+
+def metadata_path(video: Path) -> Path:
+    """영상의 강의 정보 파일. 이전 구조(<강의 폴더>/source/영상, <강의 폴더>/metadata/lecture.json)도 찾는다."""
+    video = Path(video)
+    old = video.parent.parent / "metadata" / "lecture.json"
+    if video.parent.name == "source" and old.exists():
+        return old
+    return video.parent / METADATA_DIR / f"{video.stem}.json"
+
+
+def hide_folder(path: Path) -> None:
+    """Windows 탐색기에서 보이지 않게 (macOS/Linux 는 이름이 . 으로 시작하면 이미 숨김)."""
+    if IS_WINDOWS:
+        try:
+            import ctypes
+
+            attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path))
+            if attrs != -1:
+                ctypes.windll.kernel32.SetFileAttributesW(str(path), attrs | 0x2)  # FILE_ATTRIBUTE_HIDDEN
+        except Exception:
+            pass
+
+
 def project_dir(projects_dir: Path, name: str, media_folder: str | None = None) -> Path:
     """프로젝트 영상 폴더: 직접 지정한 폴더가 있으면 그곳, 없으면 <저장 폴더>/<프로젝트 이름>."""
     return Path(media_folder) if media_folder else Path(projects_dir) / safe_filename(name, fallback="course")

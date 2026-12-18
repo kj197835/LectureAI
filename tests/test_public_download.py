@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from lecture_manager.storage.paths import metadata_path
+
 from lecture_manager.acquisition.obs_capture import ObsUnavailableError
 from lecture_manager.acquisition.public_download import DownloadProbeError, RemoteMediaInfo, classify_error
 from lecture_manager.domain.models import AcquireMethod, BatchOptions, JobStatus
@@ -35,7 +37,7 @@ def test_public_url_downloads_without_obs(env):
     assert lec.title == "My Lecture" and lec.expected_duration == 60
     [asset] = db.assets_for_lecture(lec.id)
     assert asset.source_type == "public_download" and asset.path.endswith(".mp4")
-    meta = json.loads((Path(asset.path).parent.parent / "metadata" / "lecture.json").read_text(encoding="utf-8"))
+    meta = json.loads(metadata_path(Path(asset.path)).read_text(encoding="utf-8"))
     assert meta["download"]["title"] == "My Lecture"
     assert not (settings.settings_dir / "tmp" / f"job_{job.id}").exists()
 

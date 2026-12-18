@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
-from lecture_manager.storage.paths import write_json
+from lecture_manager.storage.paths import metadata_path, write_json
 from lecture_manager.domain.models import (
     BatchOptions,
     Job,
@@ -164,7 +164,7 @@ class Database:
             if r["path"].startswith(old_prefix):
                 updated = new_prefix + r["path"][len(old_prefix):]
                 self._exec("UPDATE media_assets SET path = ? WHERE id = ?", (updated, r["id"]))
-                meta = Path(updated).parent.parent / "metadata" / "lecture.json"
+                meta = metadata_path(Path(updated))
                 if not meta.is_file():
                     continue
                 try:
