@@ -159,7 +159,19 @@ class FakeObsClient:
         self.scenes[name] = []
 
     def get_scene_item_list(self, name):
-        return self.NS(scene_items=[{"sourceName": s} for s in self.scenes[name]])
+        return self.NS(scene_items=[{"sourceName": s, "sceneItemId": i} for i, s in enumerate(self.scenes[name])])
+
+    # 캔버스 1920x1080, 4K 모니터 소스가 원래 크기로 놓임 (화면의 1/4 만 녹화되는 상태)
+    def get_video_settings(self):
+        return self.NS(base_width=1920, base_height=1080, output_width=1920, output_height=1080)
+
+    def get_scene_item_transform(self, scene, item_id):
+        default = {"sourceWidth": 3840.0, "sourceHeight": 2160.0, "width": 3840.0, "height": 2160.0,
+                   "positionX": 0.0, "positionY": 0.0, "boundsType": "OBS_BOUNDS_NONE"}
+        return self.NS(scene_item_transform=self.__dict__.setdefault("transforms", {}).get((scene, item_id), default))
+
+    def set_scene_item_transform(self, scene, item_id, transform):
+        self.__dict__.setdefault("transforms", {})[(scene, item_id)] = dict(transform)
 
     def get_input_list(self, kind=None):
         return self.NS(inputs=[{"inputName": n, "inputKind": k} for n, k in self.inputs.items()])
@@ -215,7 +227,7 @@ def test_setup_recording_scene_creates_dedicated_scene():
     assert c.scenes["장면"] == []  # 기존 장면은 그대로
     assert c.scenes[RECORDING_SCENE] == [SCREEN_SOURCE]  # 전역 데스크톱 오디오가 있으니 소리는 추가 안 함
     assert c.inputs[SCREEN_SOURCE] == "monitor_capture" and c.current == RECORDING_SCENE
-    assert len(done) == 4  # 장면 + 화면 캡처 + 모니터 선택 + 장면 전환
+    assert len(done) == 5  # 장면 + 화면 캡처 + 모니터 선택 + 캔버스 맞춤 + 장면 전환
     # 두 번 눌러도 중복으로 만들지 않는다
     make_rec(c).setup_recording_scene()
     assert c.scenes[RECORDING_SCENE] == [SCREEN_SOURCE]
@@ -258,3 +270,29 @@ def test_existing_blank_source_is_fixed_before_recording_but_user_choice_kept():
     assert rec.ensure_monitor_selected() == [(SCREEN_SOURCE, "LS28: 3840x2160 @ 0,0 (주 모니터)")]
     c.settings[SCREEN_SOURCE]["monitor_id"] = "MON2"  # 사용자가 다른 모니터를 고름
     assert rec.ensure_monitor_selected() == [] and c.settings[SCREEN_SOURCE]["monitor_id"] == "MON2"
+
+
+def test_screen_larger_than_canvas_is_fitted():
+    from lecture_manager.acquisition.obs_capture import RECORDING_SCENE, SCREEN_SOURCE
+
+    c = FakeObsClient()
+    make_rec(c).setup_recording_scene()
+    t = c.transforms[(RECORDING_SCENE, 0)]
+    assert t["boundsType"] == "OBS_BOUNDS_SCALE_INNER" and (t["boundsWidth"], t["boundsHeight"]) == (1920, 1080)
+    assert (t["positionX"], t["positionY"]) == (0.0, 0.0)
+    assert make_rec(c).fit_to_canvas(RECORDING_SCENE) == []  # 이미 맞춤 → 다시 바꾸지 않음
+
+
+def test_user_sized_or_fitting_source_is_kept():
+    from lecture_manager.acquisition.obs_capture import RECORDING_SCENE, SCREEN_SOURCE
+
+    c = FakeObsClient()
+    c.scenes[RECORDING_SCENE] = [SCREEN_SOURCE]
+    c.inputs[SCREEN_SOURCE] = "monitor_capture"
+    c.transforms = {(RECORDING_SCENE, 0): {"sourceWidth": 1920.0, "sourceHeight": 1080.0, "width": 1920.0,
+                                           "height": 1080.0, "positionX": 0.0, "positionY": 0.0,
+                                           "boundsType": "OBS_BOUNDS_NONE"}}  # 이미 캔버스와 같음
+    assert make_rec(c).fit_to_canvas(RECORDING_SCENE) == []
+    c.transforms[(RECORDING_SCENE, 0)] = {"boundsType": "OBS_BOUNDS_STRETCH", "width": 500.0}  # 사용자가 직접 지정
+    assert make_rec(c).fit_to_canvas(RECORDING_SCENE) == []
+    assert c.transforms[(RECORDING_SCENE, 0)]["boundsType"] == "OBS_BOUNDS_STRETCH"

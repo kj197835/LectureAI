@@ -107,6 +107,8 @@ class ObsWebsocketRecorder:
             done.append("화면 캡처(주 모니터) 추가")
         for name, monitor in self.ensure_monitor_selected(scene):
             done.append(f"'{name}' 캡처 모니터 선택: {monitor}")
+        for name in self.fit_to_canvas(scene):
+            done.append(f"'{name}' 크기를 녹화 화면에 맞춤")
 
         # 소리: OBS 전역 '데스크톱 오디오'가 있으면 모든 장면에 녹음되므로 추가하지 않는다.
         if not c.get_special_inputs().desktop1:
@@ -148,6 +150,39 @@ class ObsWebsocketRecorder:
             fixed.append((name, primary["itemName"]))
         return fixed
 
+    def fit_to_canvas(self, scene: str | None = None) -> list[str]:
+        """화면 캡처가 녹화 캔버스보다 크거나 작게 놓여 있으면 캔버스에 꼭 맞춘다. 맞춘 소스 이름 목록.
+
+        예: 4K 모니터(3840x2160)를 1920x1080 캔버스에 원래 크기로 두면 화면의 왼쪽 위 1/4 만 녹화된다.
+        사용자가 OBS 에서 '경계 상자'를 직접 지정한 소스는 건드리지 않는다.
+        """
+        c = self._require()
+        scene = scene or self.scene or c.get_current_program_scene().current_program_scene_name
+        video = c.get_video_settings()
+        cw, ch = float(video.base_width), float(video.base_height)
+        inputs = {i["inputName"]: i["inputKind"] for i in c.get_input_list().inputs}
+        fitted = []
+        for item in c.get_scene_item_list(scene).scene_items:
+            name = item["sourceName"]
+            if inputs.get(name) not in SCREEN_CAPTURE_KINDS:
+                continue
+            t = c.get_scene_item_transform(scene, item["sceneItemId"]).scene_item_transform
+            if t.get("boundsType", "OBS_BOUNDS_NONE") != "OBS_BOUNDS_NONE":
+                continue  # 사용자가 직접 맞춘 소스
+            fits = (t.get("sourceWidth") and abs(t.get("width", 0) - cw) < 1 and abs(t.get("height", 0) - ch) < 1
+                    and abs(t.get("positionX", 0)) < 1 and abs(t.get("positionY", 0)) < 1)
+            if fits:
+                continue
+            c.set_scene_item_transform(scene, item["sceneItemId"], {
+                "positionX": 0.0, "positionY": 0.0, "alignment": 5,  # 왼쪽 위 기준
+                "boundsType": "OBS_BOUNDS_SCALE_INNER", "boundsAlignment": 0,
+                "boundsWidth": cw, "boundsHeight": ch, "scaleX": 1.0, "scaleY": 1.0, "rotation": 0.0,
+            })
+            log.info("OBS '%s' 를 캔버스(%dx%d)에 맞춤 (원본 %sx%s)", name, cw, ch,
+                     t.get("sourceWidth"), t.get("sourceHeight"))
+            fitted.append(name)
+        return fitted
+
     @staticmethod
     def _add_source(c, scene: str, name: str, kind: str, inputs: dict[str, str]) -> None:
         if name in inputs:  # 이전에 만든 소스가 있으면 이 장면에 다시 붙인다
@@ -161,11 +196,13 @@ class ObsWebsocketRecorder:
             raise ObsUnavailableError("OBS가 이미 녹화 중입니다. 다른 녹화를 먼저 종료하세요.")
         if self.scene:
             c.set_current_program_scene(self.scene)
-        try:  # 모니터가 비어 있는 화면 캡처 → 빈 화면 녹화 방지
-            if self.ensure_monitor_selected():
+        try:  # 모니터가 비어 있는 화면 캡처 → 빈 화면 녹화 방지, 캔버스보다 큰 화면 → 일부만 녹화 방지
+            changed = self.ensure_monitor_selected()
+            changed += self.fit_to_canvas()
+            if changed:
                 time.sleep(1.0)  # 캡처가 실제 화면을 받기 시작할 시간
         except Exception as e:
-            log.warning("화면 캡처 모니터 확인 실패: %s", type(e).__name__)
+            log.warning("화면 캡처 확인 실패: %s", type(e).__name__)
         try:
             c.start_record()
         except Exception as e:

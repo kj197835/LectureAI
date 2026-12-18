@@ -83,6 +83,29 @@ _STATE_JS = """
 }
 """
 
+# 전체화면이 막힌 경우(iframe 권한 정책 등)의 대안: 영상과 그 영상을 담은 iframe 들을 창 전체로 키운다.
+# 원래 style 은 data-lm-style 에 보관했다가 _UNFILL_JS 로 되돌린다.
+_FILL_JS = """
+(el) => {
+  if (!el.hasAttribute('data-lm-style')) el.setAttribute('data-lm-style', el.getAttribute('style') || '');
+  el.style.cssText += ';position:fixed!important;left:0!important;top:0!important;right:auto!important;' +
+    'bottom:auto!important;width:100vw!important;height:100vh!important;max-width:none!important;' +
+    'max-height:none!important;margin:0!important;border:0!important;transform:none!important;' +
+    'z-index:2147483647!important;background:#000!important;' +
+    (el.tagName === 'VIDEO' ? 'object-fit:contain!important;' : '');
+}
+"""
+
+_UNFILL_JS = """
+() => {
+  for (const el of document.querySelectorAll('[data-lm-style]')) {
+    const old = el.getAttribute('data-lm-style');
+    if (old) el.setAttribute('style', old); else el.removeAttribute('style');
+    el.removeAttribute('data-lm-style');
+  }
+}
+"""
+
 _PREPARE_JS = """
 async (fullscreen) => {
   const v = window.__lmVideo;
@@ -270,12 +293,63 @@ class PlaywrightChromeController:
         self._page.bring_to_front()
         if self._frame is not None:
             self._frame.evaluate(_PREPARE_JS, fullscreen)
+            if fullscreen:
+                self._ensure_fullscreen()
 
     def play(self, fullscreen: bool) -> None:
         if self._frame is None:
             raise RuntimeError("재생할 영상이 선택되지 않았습니다")
         self._page.bring_to_front()
         self._frame.evaluate(_PLAY_JS, fullscreen)
+        if fullscreen:
+            self._ensure_fullscreen()
+
+    def _ensure_fullscreen(self) -> None:
+        """영상 전체화면이 거부됐으면(예: iframe 권한 정책) Chrome 창을 전체화면(F11 처럼)으로 바꾸고
+        영상을 창 전체로 키운다. 탭·주소창이 녹화되지 않게 하기 위함."""
+        if getattr(self, "_filled", False):
+            return
+        try:
+            if self._frame.evaluate("() => !!document.fullscreenElement"):
+                return
+        except Exception:
+            return
+        try:
+            self._set_window_state("fullscreen")
+            self._filled = True
+            video = self._frame.evaluate_handle("() => window.__lmVideo").as_element()
+            if video is not None:
+                video.evaluate(_FILL_JS)
+            frame = self._frame
+            while frame.parent_frame is not None:  # 영상을 담은 iframe 들도 창 전체로
+                frame.frame_element().evaluate(_FILL_JS)
+                frame = frame.parent_frame
+            log.info("영상 전체화면이 거부되어 Chrome 창 전체화면 + 영상 확대로 대신합니다")
+        except Exception as e:
+            log.warning("전체화면 대체 실패: %s", type(e).__name__)
+
+    def _restore_view(self) -> None:
+        if not getattr(self, "_filled", False):
+            return
+        self._filled = False
+        for frame in self._page.frames:
+            try:
+                frame.evaluate(_UNFILL_JS)
+            except Exception:
+                pass
+        try:
+            self._set_window_state("normal")
+            self._set_window_state("maximized" if IS_WINDOWS else "normal")
+        except Exception as e:
+            log.warning("Chrome 창 복원 실패: %s", type(e).__name__)
+
+    def _set_window_state(self, state: str) -> None:
+        cdp = self._ctx.new_cdp_session(self._page)
+        try:
+            window = cdp.send("Browser.getWindowForTarget")["windowId"]
+            cdp.send("Browser.setWindowBounds", {"windowId": window, "bounds": {"windowState": state}})
+        finally:
+            cdp.detach()
 
     def video_state(self) -> VideoState | None:
         if self._frame is None:
@@ -292,6 +366,7 @@ class PlaywrightChromeController:
                 self._frame.evaluate(_STOP_JS)
             except Exception:
                 pass
+        self._restore_view()
 
     def hold_frame(self) -> None:
         """후행 녹화 중에는 전체 화면을 유지한 채 다음 영상의 재생도 막는다."""
