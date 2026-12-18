@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from lecture_manager.platform_utils import IS_MAC, IS_WINDOWS, no_window_flags
+from lecture_manager.platform_utils import IS_MAC, IS_WINDOWS, clean_dll_search_for_children, no_window_flags
 
 log = logging.getLogger(__name__)
 
@@ -93,10 +93,11 @@ def is_obs_running() -> bool:
 
 def launch_obs(path: Path) -> None:
     """OBS 실행. Windows 의 OBS 는 작업 폴더가 bin\\64bit 이어야 언어 파일을 찾는다."""
-    if IS_MAC:
-        subprocess.Popen(["open", "-a", str(path)])
-    else:
-        subprocess.Popen([str(path)], cwd=str(path.parent))
+    with clean_dll_search_for_children():
+        if IS_MAC:
+            subprocess.Popen(["open", "-a", str(path)])
+        else:
+            subprocess.Popen([str(path)], cwd=str(path.parent))
 
 
 # ---- 3) OBS WebSocket 설정 ----------------------------------------------

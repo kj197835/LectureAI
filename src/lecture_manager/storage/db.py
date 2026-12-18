@@ -1,4 +1,6 @@
-"""SQLite 저장소: 프로젝트, 강의, 미디어, 작업, 연속 녹화 배치, 사이트별 녹화 허용 정책."""
+"""SQLite 저장소: 프로젝트, 강의, 미디어, 작업, 연속 녹화 배치.
+
+recording_policies 테이블은 이전 버전 DB 호환을 위해 남겨 두지만 더 이상 사용하지 않는다 (모든 사이트 허용)."""
 
 from __future__ import annotations
 
@@ -285,44 +287,3 @@ class Database:
             (JobStatus.INTERRUPTED.value, "앱 비정상 종료로 중단됨", now(), JobStatus.RUNNING.value),
         )
         return cur.rowcount
-
-    # ---- recording policy -------------------------------------------
-    def set_recording_policy(self, domain: str, allowed: bool, note: str = "") -> None:
-        self.set_site_policy(domain, record=allowed, note=note)
-
-    def set_site_policy(self, domain: str, *, record: bool | None = None, download: bool | None = None,
-                        note: str | None = None) -> None:
-        """사이트(도메인)별 허용 확인. None 인 항목은 기존 값을 유지한다."""
-        domain = domain.lower().strip()
-        if domain.startswith("www."):
-            domain = domain[4:]
-        row = self._one("SELECT * FROM recording_policies WHERE domain = ?", (domain,))
-        cur = dict(row) if row else {"allowed": 0, "download_allowed": None, "note": ""}
-        self._exec(
-            "INSERT INTO recording_policies(domain, allowed, download_allowed, note, confirmed_at)"
-            " VALUES (?,?,?,?,?) ON CONFLICT(domain) DO UPDATE SET allowed=excluded.allowed,"
-            " download_allowed=excluded.download_allowed, note=excluded.note, confirmed_at=excluded.confirmed_at",
-            (domain,
-             int(record) if record is not None else cur["allowed"],
-             int(download) if download is not None else cur["download_allowed"],
-             note if note is not None else cur["note"], now()),
-        )
-
-    def recording_policies(self) -> list[dict]:
-        return [dict(r) for r in self._all("SELECT * FROM recording_policies ORDER BY domain")]
-
-    def _policy_value(self, url: str, column: str) -> bool:
-        """가장 구체적인 도메인부터 상위 도메인 순으로, 값이 기록된 첫 정책을 따른다.
-        기록이 없으면 False (요구사항서 3장: 확인되지 않은 수집 방식은 비활성)."""
-        parts = domain_of(url).split(".")
-        for i in range(len(parts) - 1):
-            row = self._one(f"SELECT {column} AS v FROM recording_policies WHERE domain = ?", (".".join(parts[i:]),))
-            if row is not None and row["v"] is not None:
-                return bool(row["v"])
-        return False
-
-    def is_recording_allowed(self, url: str) -> bool:
-        return self._policy_value(url, "allowed")
-
-    def is_download_allowed(self, url: str) -> bool:
-        return self._policy_value(url, "download_allowed")

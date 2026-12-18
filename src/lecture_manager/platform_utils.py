@@ -53,6 +53,28 @@ def no_window_flags() -> int:
     return getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
 
 
+@contextlib.contextmanager
+def clean_dll_search_for_children() -> Iterator[None]:
+    """PyInstaller exe 에서 다른 프로그램(OBS, Chrome)을 실행할 때 사용.
+
+    exe 는 자기 _internal 폴더를 DLL 검색 경로(SetDllDirectory)로 지정하는데, 자식 프로세스가 이를 물려받으면
+    OBS 가 우리 폴더의 VCRUNTIME 등을 불러와 충돌하거나 exe 폴더가 잠긴다. 실행하는 순간만 기본값으로 되돌린다.
+    """
+    if not (IS_WINDOWS and getattr(sys, "frozen", False)):
+        yield
+        return
+    import ctypes
+
+    k32 = ctypes.windll.kernel32
+    buf = ctypes.create_unicode_buffer(32768)
+    previous = buf.value if k32.GetDllDirectoryW(len(buf), buf) else None
+    k32.SetDllDirectoryW(None)
+    try:
+        yield
+    finally:
+        k32.SetDllDirectoryW(previous)
+
+
 def credential_store_name() -> str:
     if IS_WINDOWS:
         return "Windows 자격 증명 관리자"

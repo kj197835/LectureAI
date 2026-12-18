@@ -19,7 +19,6 @@ def test_collect_and_reopen(tmp_path, monkeypatch):
 
     app = QApplication.instance() or QApplication([])
     ctx = AppContext(AppSettings(root_path=tmp_path, min_free_space_mb=0))
-    ctx.db.set_site_policy("youtube.com", download=True, note="모의 수집")
     fake = FakeDownloader({YT: public("강의 A")})
     monkeypatch.setattr(ui, "BatchRecordingRunner", partial(
         ui.BatchRecordingRunner, downloader_factory=lambda: fake,

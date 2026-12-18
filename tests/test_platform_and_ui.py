@@ -66,11 +66,11 @@ def test_ui_smoke(tmp_path, monkeypatch):
     from PySide6.QtWidgets import QLabel
     assert not w.windowIcon().pixmap(32, 32).isNull()
     assert not w.findChild(QLabel, "appIcon").pixmap().isNull()
-    assert w.edit.isEnabled()
+    assert w.edit.isEnabled() and w.delete_button.isEnabled()
     first = w.batch_id
     QTimer.singleShot(0, w.input_dialog.reject)
-    w.new_button.click()
-    assert w.batch_id == first
+    w.add_button.click()  # 취소해도 목록은 그대로
+    assert w.batch_id == first and w.table.rowCount() == 2
     w.tabs[2].click()
     assert w.history.rowCount() == 1
     w.open_button.click()
@@ -83,3 +83,23 @@ def test_ui_smoke(tmp_path, monkeypatch):
         if getattr(h, "baseFilename", "").startswith(str(tmp_path)):
             h.close()
             root_logger.removeHandler(h)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 전용")
+def test_child_processes_do_not_inherit_exe_dll_dir(tmp_path, monkeypatch):
+    import ctypes
+
+    k32 = ctypes.windll.kernel32
+    buf = ctypes.create_unicode_buffer(32768)
+
+    def current():
+        return buf.value if k32.GetDllDirectoryW(len(buf), buf) else ""
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    k32.SetDllDirectoryW(str(tmp_path))  # exe 의 _internal 흉내
+    try:
+        with platform_utils.clean_dll_search_for_children():
+            assert current() == ""
+        assert current() == str(tmp_path)
+    finally:
+        k32.SetDllDirectoryW(None)

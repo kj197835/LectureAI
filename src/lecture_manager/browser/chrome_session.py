@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from lecture_manager.platform_utils import IS_WINDOWS
+from lecture_manager.platform_utils import IS_MAC, IS_WINDOWS, clean_dll_search_for_children
 
 log = logging.getLogger(__name__)
 
@@ -102,6 +102,57 @@ async () => {
 """
 
 
+# 로그인 화면 판정: 보이는 비밀번호 입력칸이 있고 <video> 는 없음
+_LOGIN_FORM_JS = """
+() => {
+  const pw = Array.from(document.querySelectorAll('input[type=password]'))
+    .some(e => e.offsetWidth > 0 && e.offsetHeight > 0);
+  return pw && !document.querySelector('video');
+}
+"""
+
+
+def find_chrome(channel: str | None = "chrome") -> Path | None:
+    """설치된 Chrome(또는 Edge) 실행 파일 위치."""
+    import os
+
+    if channel == "msedge":
+        names = [r"Microsoft\Edge\Application\msedge.exe"]
+        mac = ["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
+    else:
+        names = [r"Google\Chrome\Application\chrome.exe"]
+        mac = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+               str(Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome")]
+    if IS_WINDOWS:
+        roots = [os.environ.get(v) for v in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")]
+        candidates = [Path(r) / n for r in roots if r for n in names]
+    elif IS_MAC:
+        candidates = [Path(p) for p in mac]
+    else:
+        import shutil
+
+        found = shutil.which("google-chrome") or shutil.which("chromium")
+        candidates = [Path(found)] if found else []
+    return next((p for p in candidates if p.exists()), None)
+
+
+def open_login_window(profile_dir: Path, urls: list[str], channel: str | None = "chrome"):
+    """앱 전용 Chrome 프로필을 일반 Chrome 창으로 연다. 사용자가 직접 로그인하면 그 로그인이 녹화 때도 유지된다.
+
+    평소 쓰는 Chrome 프로필은 Chrome 136+ 보안 정책상 자동 제어할 수 없으므로, 녹화용 프로필에 한 번 로그인해 두는 방식이다.
+    앱은 쿠키·비밀번호를 읽지 않는다. 반환값: subprocess.Popen
+    """
+    import subprocess
+
+    exe = find_chrome(channel)
+    if exe is None:
+        raise RuntimeError("Chrome을 찾을 수 없습니다. Google Chrome을 설치하세요.")
+    Path(profile_dir).mkdir(parents=True, exist_ok=True)
+    with clean_dll_search_for_children():
+        return subprocess.Popen([str(exe), f"--user-data-dir={profile_dir}", "--no-first-run",
+                                 "--no-default-browser-check", "--new-window", *urls])
+
+
 class PlaywrightChromeController:
     def __init__(self, profile_dir: Path, login_url_patterns: list[str] | None = None,
                  nav_timeout_ms: int = 60_000, channel: str | None = "chrome"):
@@ -120,16 +171,24 @@ class PlaywrightChromeController:
         except ImportError as e:
             raise RuntimeError("playwright 패키지가 필요합니다 (pip install playwright)") from e
         self.profile_dir.mkdir(parents=True, exist_ok=True)
-        self._pw = sync_playwright().start()
+        with clean_dll_search_for_children():  # Playwright 드라이버·Chrome 이 exe 의 DLL 폴더를 물려받지 않도록
+            self._pw = sync_playwright().start()
         # 설치된 Chrome 사용 (Windows/macOS 공통, 별도 브라우저 다운로드 불필요).
         # --start-maximized 는 Windows 에서만 동작하므로 macOS 에서는 창 크기를 직접 지정한다.
         args = ["--autoplay-policy=no-user-gesture-required"]
         args.append("--start-maximized" if IS_WINDOWS else "--window-size=1600,1000")
-        self._ctx = self._pw.chromium.launch_persistent_context(
-            str(self.profile_dir), channel=self.channel or None, headless=False, no_viewport=True,
-            args=args,
-            ignore_default_args=["--mute-audio"],
-        )
+        # macOS: Playwright 기본값(--use-mock-keychain)을 빼야 로그인 창에서 만든 로그인 쿠키를 그대로 쓸 수 있다
+        ignore = ["--mute-audio"] + (["--use-mock-keychain"] if IS_MAC else [])
+        try:
+            self._ctx = self._pw.chromium.launch_persistent_context(
+                str(self.profile_dir), channel=self.channel or None, headless=False, no_viewport=True,
+                args=args, ignore_default_args=ignore,
+            )
+        except Exception as e:
+            self._pw.stop()
+            self._pw = None
+            raise RuntimeError("녹화용 Chrome을 시작하지 못했습니다. 'Chrome 로그인'으로 연 창이 남아 있으면 "
+                               f"닫은 뒤 다시 시도하세요. ({type(e).__name__})") from None
         self._page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
 
     def open(self, url: str) -> str:
@@ -152,6 +211,13 @@ class PlaywrightChromeController:
             page.wait_for_load_state("networkidle", timeout=15_000)
         except Exception:
             pass
+        try:
+            login_form = page.evaluate(_LOGIN_FORM_JS)
+        except Exception:
+            login_form = False
+        if login_form:  # 주소는 그대로인데 로그인 화면만 보이는 사이트 (로그인 화면을 녹화하지 않도록)
+            raise PageAccessError(PageAccessError.LOGIN_REQUIRED,
+                                  "로그인 화면이 표시되었습니다. 열린 Chrome 창에서 직접 로그인한 뒤 '재개'를 누르세요.")
         return page.title()
 
     def find_video(self, timeout: float) -> VideoState | None:

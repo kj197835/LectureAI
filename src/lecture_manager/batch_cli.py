@@ -1,8 +1,5 @@
 """연속 수집 CLI (UI 없이 사용). 공개 URL 은 자동 다운로드, 인증이 필요한 URL 은 녹화.
 
-  python -m lecture_manager.batch_cli policy allow-download youtube.com --note "본인 채널 영상"
-  python -m lecture_manager.batch_cli policy allow training.digitaldjtips.com --note "권리자 서면 허가 2026-12-18"
-  python -m lecture_manager.batch_cli policy list
   python -m lecture_manager.batch_cli obs-test
   python -m lecture_manager.batch_cli run urls.txt --project "Digital DJ Tips"
   python -m lecture_manager.batch_cli resume            # 마지막 배치의 남은 항목 이어서 녹화
@@ -55,12 +52,6 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="lecture-batch", description="여러 강의 URL 연속 수집 (다운로드/녹화)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    pol = sub.add_parser("policy", help="사이트별 다운로드·녹화 허용 확인 기록")
-    pol.add_argument("action", choices=["allow", "deny", "allow-download", "deny-download", "list"],
-                     help="allow/deny = 녹화, allow-download/deny-download = 공개 영상 다운로드")
-    pol.add_argument("domain", nargs="?")
-    pol.add_argument("--note", default="", help="허용 근거 (약관 조항, 권리자 허가 등)")
-
     sub.add_parser("obs-test", help="OBS 연결 테스트")
 
     run = sub.add_parser("run", help="URL 목록 파일로 새 배치 실행")
@@ -79,25 +70,6 @@ def main(argv: list[str] | None = None) -> int:
 
     args = p.parse_args(argv)
     ctx = AppContext()
-
-    if args.cmd == "policy":
-        if args.action == "list":
-            for row in ctx.db.recording_policies():
-                dl = {None: "미확인", 0: "불가", 1: "허용"}[row["download_allowed"]]
-                rec = "허용" if row["allowed"] else "불가"
-                print(f"{row['domain']:36} 다운로드 {dl:4} 녹화 {rec:4} {row['confirmed_at']}  {row['note']}")
-            return 0
-        if not args.domain:
-            p.error("domain 이 필요합니다")
-        allowed = args.action.startswith("allow")
-        if args.action.endswith("download"):
-            ctx.db.set_site_policy(args.domain, download=allowed, note=args.note or None)
-            what = "다운로드"
-        else:
-            ctx.db.set_site_policy(args.domain, record=allowed, note=args.note or None)
-            what = "녹화"
-        print(f"{args.domain}: {what} {'허용 확인' if allowed else '불가'} 로 기록했습니다")
-        return 0
 
     if args.cmd == "obs-test":
         from lecture_manager.acquisition.obs_setup import describe, diagnose, install_command, DOWNLOAD_URL
@@ -122,9 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     for d in result.duplicates:
         print(f"[중복 제외] {d}")
     for i, item in enumerate(result.items, 1):
-        flags = ("다운로드" if ctx.db.is_download_allowed(item.url) else "") + \
-                ("+녹화" if ctx.db.is_recording_allowed(item.url) else "")
-        print(f"{i:3}. [{flags.strip('+') or '허용 미확인(CC 영상만 다운로드)'}]  {item.url}  {item.title}")
+        print(f"{i:3}. {item.url}  {item.title}")
     if not result.items:
         return 1
     if args.dry_run:

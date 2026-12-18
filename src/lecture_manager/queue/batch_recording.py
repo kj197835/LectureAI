@@ -1,14 +1,14 @@
 """여러 URL 연속 수집 실행기 (F04 + F06 + F10 + F11).
 
 항목마다 수집 방식(auto / download / record):
-  auto     : 공개 영상 확인(yt-dlp, 쿠키 없음) → 다운로드 허용(사이트 정책 또는 CC 라이선스)이면 다운로드.
+  auto     : 공개 영상 확인(yt-dlp, 쿠키 없음) → 받을 수 있으면 다운로드.
              로그인·회원 전용 등 인증이 필요하거나 직접 받을 영상이 없으면 → 녹화로 전환.
   download : 다운로드만
   record   : 녹화만
 OBS·Chrome 은 녹화가 실제로 필요한 항목에서만 시작한다 (다운로드만 하는 목록은 OBS 없이 동작).
 
 녹화 흐름:
-  정책 확인 → 저장 공간 확인 → 페이지 열기(로그인/접근 오류 감지) → <video> 탐색(DRM 이면 건너뜀)
+  저장 공간 확인 → 페이지 열기(로그인/접근 오류 감지) → <video> 탐색(DRM 이면 건너뜀)
   → OBS 녹화 시작 → 재생 → 종료 감지 → OBS 녹화 종료 → 파일 이동·검증·체크섬·중복 확인 → DB/JSON 기록
 
 대기열 제어:
@@ -308,16 +308,6 @@ class BatchRecordingRunner:
             raise _Fatal(f"다운로드 불가: {e}") from None
         self._check_interrupt()
 
-        if self.db.is_download_allowed(lecture.url):
-            permission = "site_policy"
-        elif info.is_creative_commons:
-            permission = f"license: {info.license}"
-        else:
-            if not only and self.db.is_recording_allowed(lecture.url):
-                self._log(f"{tag}: 다운로드 허용 미확인 → 녹화로 전환")
-                return None
-            raise _Skip("이 사이트의 다운로드·녹화 허용이 확인되지 않았습니다 (사이트 허용 관리에서 확인 후 '다시 대기로')")
-
         if not lecture.title and info.title:
             self.db.update_lecture_title(lecture.id, info.title.strip()[:200])
         if not lecture.expected_duration and info.duration:
@@ -350,7 +340,7 @@ class BatchRecordingRunner:
         self._update(job.id, message="파일 검증 중")
         try:
             return self._finalize(job, lecture, path, "public_download",
-                                  {"download": {**info.summary(), "permission": permission}})
+                                  {"download": info.summary()})
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -362,15 +352,15 @@ class BatchRecordingRunner:
             self.recorder = recorder
         if self.browser is None:
             browser = self.browser_factory()
-            browser.start()
+            try:
+                browser.start()
+            except RuntimeError as e:  # 예: 로그인용 Chrome 창이 같은 프로필을 쓰고 있음 → 사용자 조치 후 재개
+                raise _NeedsUser(str(e)) from None
             self.browser = browser
 
     def _process_record(self, job: Job, lecture: Lecture) -> Path:
         tag = f"[{job.position + 1}] {lecture.title or lecture.url}"
         opts = self.options
-
-        if not self.db.is_recording_allowed(lecture.url):
-            raise _Skip("이 사이트의 녹화 허용 여부가 확인되지 않았습니다 (사이트 허용 관리에서 확인 후 재시도)")
 
         self._check_disk(lecture)
         self._ensure_recording_tools()

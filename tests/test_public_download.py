@@ -26,9 +26,8 @@ class NoObs(FakeRecorder):
 
 def test_public_url_downloads_without_obs(env):
     settings, db, *_ = env
-    db.set_site_policy("youtube.com", download=True, note="자체 채널 영상")
     dl = FakeDownloader({YT: public("My Lecture")})
-    runner, batch_id, _ = run(env, [YT], FakeBrowser(), allow=False, downloader=dl, recorder=NoObs(env[3]))
+    runner, batch_id, _ = run(env, [YT], FakeBrowser(), downloader=dl, recorder=NoObs(env[3]))
     runner.run()
     [job] = db.batch_jobs(batch_id)
     assert job.status == JobStatus.COMPLETED
@@ -37,13 +36,13 @@ def test_public_url_downloads_without_obs(env):
     [asset] = db.assets_for_lecture(lec.id)
     assert asset.source_type == "public_download" and asset.path.endswith(".mp4")
     meta = json.loads((Path(asset.path).parent.parent / "metadata" / "lecture.json").read_text(encoding="utf-8"))
-    assert meta["download"]["permission"] == "site_policy"
+    assert meta["download"]["title"] == "My Lecture"
     assert not (settings.settings_dir / "tmp" / f"job_{job.id}").exists()
 
 
-def test_creative_commons_downloads_without_site_policy(env):
+def test_creative_commons_video_downloads(env):
     dl = FakeDownloader({YT: public(license="Creative Commons Attribution license (reuse allowed)")})
-    runner, batch_id, _ = run(env, [YT], FakeBrowser(), allow=False, downloader=dl)
+    runner, batch_id, _ = run(env, [YT], FakeBrowser(), downloader=dl)
     runner.run()
     assert statuses(env[1], batch_id) == [JobStatus.COMPLETED]
     assert dl.downloaded == [YT]
@@ -58,21 +57,13 @@ def test_auth_required_falls_back_to_recording(env):
     assert env[1].assets_for_lecture(job.lecture_id)[0].source_type == "obs_recording"
 
 
-def test_download_not_confirmed_uses_recording_if_allowed(env):
+def test_any_public_video_downloads_without_confirmation(env):
     url = "https://example.com/public/1"
     dl = FakeDownloader({url: public()})
     runner, batch_id, recorder = run(env, [url], FakeBrowser(), downloader=dl)
     runner.run()
     assert statuses(env[1], batch_id) == [JobStatus.COMPLETED]
-    assert dl.downloaded == [] and recorder.starts == 1
-
-
-def test_nothing_confirmed_is_skipped(env):
-    dl = FakeDownloader({YT: public()})
-    runner, batch_id, recorder = run(env, [YT], FakeBrowser(), allow=False, downloader=dl)
-    runner.run()
-    assert statuses(env[1], batch_id) == [JobStatus.SKIPPED]
-    assert dl.downloaded == [] and recorder.starts == 0
+    assert dl.downloaded == [url] and recorder.starts == 0
 
 
 def test_download_only_mode_does_not_record(env):
@@ -85,7 +76,6 @@ def test_download_only_mode_does_not_record(env):
 
 def test_obs_missing_fails_record_items_but_downloads_continue(env):
     db = env[1]
-    db.set_site_policy("youtube.com", download=True)
     dl = FakeDownloader({YT: public()})
     runner, batch_id, _ = run(env, [MEMBERS, YT], FakeBrowser(), downloader=dl, recorder=NoObs(env[3]))
     runner.run()
@@ -97,15 +87,6 @@ def test_drm_probe_is_skipped(env):
     runner, batch_id, recorder = run(env, [YT], FakeBrowser(), downloader=dl)
     runner.run()
     assert statuses(env[1], batch_id) == [JobStatus.SKIPPED] and recorder.starts == 0
-
-
-def test_policy_columns_are_independent(env):
-    db = env[1]
-    db.set_site_policy("youtube.com", download=True)
-    assert db.is_download_allowed("https://youtu.be/abc")  # 단축 주소도 youtube.com 정책
-    assert not db.is_recording_allowed(YT)
-    db.set_site_policy("youtube.com", record=True)
-    assert db.is_download_allowed(YT) and db.is_recording_allowed(YT)
 
 
 @pytest.mark.parametrize("msg,kind", [

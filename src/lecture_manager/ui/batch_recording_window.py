@@ -12,15 +12,16 @@ from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QSize, Qt, Signal, QUrl
-from PySide6.QtGui import QColor, QDesktopServices
+from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog,QDoubleSpinBox, QFileDialog,
     QFormLayout, QMenu, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
     QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QStackedWidget, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from lecture_manager.app_context import AppContext
+from lecture_manager.browser.chrome_session import open_login_window
 from lecture_manager.domain.models import RUNNABLE_STATUSES, TERMINAL_STATUSES, AcquireMethod, BatchOptions, EndDetection, Job, JobStatus
 from lecture_manager.queue.batch_recording import BatchCallbacks, BatchRecordingRunner
 from lecture_manager.queue.url_list import parse_duration, parse_url_list
@@ -35,6 +36,9 @@ STATUS_KO = {
     JobStatus.INTERRUPTED: "중단됨", JobStatus.SKIPPED: "건너뜀",
 }
 COLS = ["#", "URL", "제목", "예상 길이", "방식", "상태", "진행률", "시도", "메시지"]
+# 다시 시작 대상: 완료되지 않았고 대기 중도 아닌 항목
+INCOMPLETE_STATUSES = {JobStatus.FAILED, JobStatus.CANCELLED, JobStatus.SKIPPED, JobStatus.INTERRUPTED,
+                       JobStatus.PAUSED}
 METHOD_KO = {"auto": "자동", "download": "다운로드", "record": "녹화", "obs_batch": "녹화"}
 
 
@@ -43,61 +47,6 @@ class _Bridge(QObject):
     log = Signal(str)
     attention = Signal(str)
     state = Signal(str)
-
-
-class PolicyDialog(QDialog):
-    """사이트별 다운로드·녹화 허용 확인. 사용자가 근거를 남기고 직접 확인해야 해당 방식이 활성화된다."""
-
-    def __init__(self, ctx: AppContext, domains: list[str], parent=None):
-        super().__init__(parent)
-        self.ctx = ctx
-        self.setWindowTitle("사이트 허용 관리")
-        lay = QVBoxLayout(self)
-        lay.addWidget(QLabel(
-            "다운로드: 플랫폼 약관이 허용하거나 본인/권리자 허락을 받은 공개 영상만 받습니다 "
-            "(Creative Commons 영상은 자동 허용).\n"
-            "녹화: 플랫폼 약관 또는 권리자가 화면 녹화를 허용한 사이트만 녹화합니다.\n"
-            "허용 근거를 기록하세요. DRM·로그인·다운로드 제한은 우회하지 않습니다."))
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["도메인", "다운로드", "녹화", "확인 시각", "근거"])
-        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
-        lay.addWidget(self.table)
-        row = QHBoxLayout()
-        self.domain = QComboBox(); self.domain.setEditable(True); self.domain.addItems(domains)
-        self.note = QLineEdit(); self.note.setPlaceholderText("허용 근거 (약관 조항, 허가 메일, 본인 채널 등)")
-        row.addWidget(self.domain); row.addWidget(self.note, 1)
-        for text, kw in (("다운로드 허용", {"download": True}), ("다운로드 불가", {"download": False}),
-                         ("녹화 허용", {"record": True}), ("녹화 불가", {"record": False})):
-            b = QPushButton(text); b.clicked.connect(lambda _=False, kw=kw: self._set(**kw)); row.addWidget(b)
-        lay.addLayout(row)
-        bb = QDialogButtonBox(QDialogButtonBox.Close); bb.rejected.connect(self.reject)
-        lay.addWidget(bb)
-        self.resize(900, 380)
-        self._reload()
-
-    def _reload(self):
-        rows = self.ctx.db.recording_policies()
-        self.table.setRowCount(len(rows))
-        label = {None: "미확인", 0: "불가", 1: "허용"}
-        for i, r in enumerate(rows):
-            values = [r["domain"], label[r["download_allowed"]], label[r["allowed"]], r["confirmed_at"], r["note"]]
-            for c, v in enumerate(values):
-                self.table.setItem(i, c, QTableWidgetItem(v))
-
-    def _set(self, record: bool | None = None, download: bool | None = None):
-        d = self.domain.currentText().strip().lower()
-        if not d:
-            return
-        allowing = bool(record or download)
-        if allowing and not self.note.text().strip():
-            QMessageBox.warning(self, "근거 필요", "허용 근거를 입력하세요.")
-            return
-        what = "영상 다운로드" if download else "화면 녹화"
-        if allowing and QMessageBox.question(
-                self, "허용 확인", f"{d} 의 약관 또는 권리자가 {what}를 허용했음을 확인했습니까?") != QMessageBox.Yes:
-            return
-        self.ctx.db.set_site_policy(d, record=record, download=download, note=self.note.text().strip() or None)
-        self._reload()
 
 
 class BatchRecordingWindow(QMainWindow):
@@ -178,7 +127,11 @@ class BatchRecordingWindow(QMainWindow):
         self.btn_resume = button("재개", self._resume, "primary")
         self.btn_skip = button("건너뛰기", self._skip)
         self.btn_stop = button("중지", self._stop)
-        for b in (self.btn_start, self.btn_pause, self.btn_resume, self.btn_skip, self.btn_stop):
+        self.btn_restart = button("↻  미완료 다시 시작", self._restart_incomplete)
+        self._restart_after_stop = False
+        self._requeue_ids: set[int] = set()
+        self._delete_ids: set[int] = set()
+        for b in (self.btn_start, self.btn_pause, self.btn_resume, self.btn_skip, self.btn_stop, self.btn_restart):
             ctrl.addWidget(b)
         ctrl.addStretch()
         hero.addLayout(ctrl)
@@ -189,16 +142,17 @@ class BatchRecordingWindow(QMainWindow):
         tools = QHBoxLayout()
         self.add_button = button("＋ URL 추가", self._show_input, "outline")
         tools.addWidget(self.add_button)
-        self.new_button = button("새 목록", self._new_batch)
-        tools.addWidget(self.new_button)
         tools.addStretch()
-        tools.addWidget(button("사이트 허용 관리", self._policy))
+        tools.addWidget(button("Chrome 로그인", self._chrome_login))
+        self.delete_button = button("삭제", self._remove)
+        self.delete_button.setToolTip("선택한 강의를 목록에서 지웁니다 (Delete 키). 받은 영상은 보관함에 남습니다.")
+        tools.addWidget(self.delete_button)
         self.edit = QPushButton("선택 항목")
         menu = QMenu(self.edit)
         for label, action in (("상세 보기", self._details),
                               ("위로", lambda: self._move(-1)), ("아래로", lambda: self._move(1)),
-                              ("예상 길이 설정", self._set_duration), ("다시 대기로", self._retry),
-                              ("목록에서 삭제", self._remove)):
+                              ("예상 길이 설정", self._set_duration), ("취소하고 다시 대기", self._retry),
+                              ):
             menu.addAction(label, action)
         self.edit.setMenu(menu)
         tools.addWidget(self.edit)
@@ -209,6 +163,7 @@ class BatchRecordingWindow(QMainWindow):
         self.table.cellDoubleClicked.connect(lambda *_: self._details())
         self.table.setToolTip("강의를 두 번 클릭하면 URL과 작업 내역을 확인할 수 있습니다.")
         self.table.itemSelectionChanged.connect(self._selection)
+        QShortcut(QKeySequence.Delete, self.table, self._remove)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(8, QHeaderView.Stretch)
         for c, width in enumerate((50, 160, 0, 98, 100, 100, 80, 60)):
@@ -268,7 +223,9 @@ class BatchRecordingWindow(QMainWindow):
         return table
 
     def _selection(self):
-        self.edit.setEnabled(bool(self.table.selectedIndexes()))
+        selected = bool(self.table.selectedIndexes())
+        self.edit.setEnabled(selected)
+        self.delete_button.setEnabled(selected)
 
     def _details(self):
         rows = self.table.selectionModel().selectedRows()
@@ -338,10 +295,7 @@ class BatchRecordingWindow(QMainWindow):
         self.input_dialog.resize(640, 370)
         form = QFormLayout(self.input_dialog)
         self.project = QLineEdit("새 프로젝트")
-        self.course = QLineEdit()
-        self.course.setPlaceholderText("비우면 프로젝트 이름으로 저장")
         form.addRow("프로젝트", self.project)
-        form.addRow("과정명", self.course)
         self.urls = QPlainTextEdit()
         self.urls.setPlaceholderText("https://example.com/1\nhttps://example.com/2 | 비트 매칭 | 20:30")
         form.addRow(QLabel("한 줄에 하나씩 입력하세요. 제목과 예상 길이는 생략할 수 있습니다."))
@@ -389,8 +343,6 @@ class BatchRecordingWindow(QMainWindow):
             return
         db = self.ctx.db
         self.project.setText(db.get_project(db.get_batch(self.batch_id)["project_id"]).name)
-        jobs = self._jobs()
-        self.course.setText(db.get_lecture(jobs[-1].lecture_id).course if jobs else "")
         self._apply_options(db.batch_options(self.batch_id))
 
     def _apply_options(self, opts):
@@ -494,6 +446,10 @@ class BatchRecordingWindow(QMainWindow):
         active = next((j for j in jobs if j.status == JobStatus.RUNNING), None)
         pending = next((j for j in jobs if j.status in RUNNABLE_STATUSES), None)
         self.btn_start.setEnabled(bool(pending) and self.state == "stopped")
+        if self.state == "stopped":
+            self.btn_restart.setVisible(any(j.status in INCOMPLETE_STATUSES for j in jobs))
+        else:
+            self.btn_restart.setVisible(True)
         self.btn_skip.setEnabled(bool(active) and self.state == "running")
         self.overall.setMaximum(max(1, len(jobs)))
         self.overall.setValue(done)
@@ -513,7 +469,7 @@ class BatchRecordingWindow(QMainWindow):
         elif self.state == "paused" and pending and pending.message:
             state += "   ·   " + pending.message
         elif jobs and not pending and self.state == "stopped":
-            state = "모두 완료" if completed == len(jobs) else "미완료 항목을 선택해 다시 대기시킬 수 있습니다"
+            state = "모두 완료" if completed == len(jobs) else "'미완료 다시 시작'으로 남은 항목을 다시 수집할 수 있습니다"
         self._shorten(self.state_label, state)
 
     @staticmethod
@@ -522,34 +478,16 @@ class BatchRecordingWindow(QMainWindow):
         label.setText(label.fontMetrics().elidedText(text, Qt.ElideRight, 390))
 
     # ---- actions ----------------------------------------------------
-    def _new_batch(self):
-        if self._running():
-            return
-        previous = self.batch_id, self.project.text(), self.course.text()
-        self.batch_id = None
-        self.project.setText("새 프로젝트")
-        self.course.clear()
-        self._reload()
-        self._show_input()
-        if self.batch_id is None:
-            self.batch_id, project, course = previous
-            self.project.setText(project)
-            self.course.setText(course)
-            self._reload()
 
     def _add_urls(self, text: str | None = None):
         text = text if isinstance(text, str) else self.urls.toPlainText()
         existing = {self.ctx.db.get_lecture(j.lecture_id).url for j in self._jobs()}
         res = parse_url_list(text, existing)
         if res.items:
-            self.ctx.db.add_batch_items(self._ensure_batch(), res.items, course=self.course.text().strip())
+            self.ctx.db.add_batch_items(self._ensure_batch(), res.items)
             self.urls.clear()
             self.input_dialog.accept()
         notes = res.errors + [f"중복 제외: {d}" for d in res.duplicates]
-        unconfirmed = sorted({domain_of(i.url) for i in res.items if not self._any_allowed(i.url)})
-        if unconfirmed:
-            notes.append("다운로드·녹화 허용 미확인 사이트: " + ", ".join(unconfirmed)
-                         + "\n(Creative Commons 공개 영상은 자동 다운로드, 그 외는 건너뜀 → '사이트 허용 관리')")
         self._append_log(f"{len(res.items)}개 추가")
         if notes:
             QMessageBox.information(self, "URL 추가 결과", "\n".join(notes))
@@ -573,17 +511,70 @@ class BatchRecordingWindow(QMainWindow):
                 self.table.selectRow(row)
 
     def _remove(self):
-        for jid in self._selected_job_ids():
-            if self.runner and self.runner.current_job_id == jid:
-                continue
-            self.ctx.db.remove_job(jid)
+        """선택 항목을 목록에서 삭제. 진행 중인 항목은 취소한 뒤 삭제한다. 받은 영상 파일·보관함 기록은 남긴다."""
+        ids = self._selected_job_ids()
+        if not ids:
+            return
+        if QMessageBox.question(
+                self, "목록에서 삭제",
+                f"선택한 {len(ids)}개 항목을 목록에서 삭제할까요?\n"
+                "(진행 중인 항목은 취소됩니다. 이미 받은 영상은 보관함에 그대로 남습니다)") != QMessageBox.Yes:
+            return
+        for jid in ids:
+            if self.runner and self._running() and self.runner.current_job_id == jid:
+                self._delete_ids.add(jid)  # 취소 처리되면 _on_job 에서 삭제
+                self._requeue_ids.discard(jid)
+                self.runner.skip_current()
+            else:
+                self.ctx.db.remove_job(jid)
         self._reload()
 
     def _retry(self):
+        """선택 항목을 처음 상태로 되돌린다. 진행 중인 항목은 취소한 뒤 대기열에 다시 넣는다."""
         for jid in self._selected_job_ids():
-            if self.ctx.db.get_job(jid).status != JobStatus.RUNNING:
+            job = self.ctx.db.get_job(jid)
+            if job.status == JobStatus.COMPLETED:
+                continue
+            if job.status == JobStatus.RUNNING and self.runner and self.runner.current_job_id == jid:
+                self._requeue_ids.add(jid)  # 취소 처리되면 _on_job 에서 다시 대기로
+                self.runner.skip_current()
+                self._append_log(f"{job.position + 1:02}번 항목을 취소하고 다시 대기시킵니다")
+            elif job.status != JobStatus.RUNNING:
                 self.ctx.db.reset_job(jid)
         self._reload()
+
+    def _incomplete_jobs(self) -> list[Job]:
+        return [j for j in self._jobs() if j.status in INCOMPLETE_STATUSES]
+
+    def _restart_incomplete(self):
+        """미완료(실패·취소·건너뜀·중단) 항목을 처음부터 다시 수집. 수집 중이면 먼저 취소한다."""
+        if self._running():
+            if QMessageBox.question(
+                    self, "취소 후 다시 시작",
+                    "진행 중인 항목을 취소하고, 완료되지 않은 항목을 모두 처음부터 다시 시작할까요?\n"
+                    "(완료된 항목은 그대로 둡니다)") != QMessageBox.Yes:
+                return
+            self._restart_after_stop = True
+            self.btn_restart.setEnabled(False)
+            self.runner.cancel()  # 'stopped' 신호가 오면 _on_state 에서 다시 시작
+            return
+        incomplete = self._incomplete_jobs()
+        if not incomplete:
+            return
+        if QMessageBox.question(
+                self, "미완료 다시 시작",
+                f"완료되지 않은 {len(incomplete)}개 항목을 처음부터 다시 시작할까요?\n"
+                "(완료된 항목은 그대로 둡니다. DRM 보호 영상은 다시 건너뜁니다)"
+        ) != QMessageBox.Yes:
+            return
+        self._reset_and_start()
+
+    def _reset_and_start(self):
+        for job in self._incomplete_jobs():
+            self.ctx.db.reset_job(job.id)
+        self._append_log("미완료 항목을 다시 대기시키고 수집을 시작합니다")
+        self._reload()
+        self._start()
 
     def _set_duration(self):
         ids = self._selected_job_ids()
@@ -600,15 +591,44 @@ class BatchRecordingWindow(QMainWindow):
             self.ctx.db.update_lecture_duration(self.ctx.db.get_job(jid).lecture_id, sec)
         self._reload()
 
-    def _any_allowed(self, url: str) -> bool:
-        return self.ctx.db.is_recording_allowed(url) or self.ctx.db.is_download_allowed(url)
-
-    def _policy(self):
-        domains = sorted({domain_of(self.ctx.db.get_lecture(j.lecture_id).url) for j in self._jobs()})
-        PolicyDialog(self.ctx, domains, self).exec()
-
     def _obs_test(self):
         ObsSetupDialog(self.ctx, self).exec()
+
+    def _login_window_open(self) -> bool:
+        proc = getattr(self, "login_proc", None)
+        return proc is not None and proc.poll() is None
+
+    def _chrome_login(self):
+        """녹화용 Chrome 프로필을 열어 사용자가 직접 로그인하게 한다 (한 번 로그인하면 유지)."""
+        if self._running():
+            QMessageBox.information(self, "Chrome 로그인", "수집 중에는 녹화용 Chrome 창에서 바로 로그인하세요.")
+            return
+        if self._login_window_open():
+            QMessageBox.information(self, "Chrome 로그인", "로그인용 Chrome 창이 이미 열려 있습니다.")
+            return
+        # 녹화가 필요할 수 있는 사이트마다 첫 강의 주소를 연다 (로그인 페이지로 자연스럽게 이동)
+        first_by_domain: dict[str, str] = {}
+        for j in self._jobs():
+            url = self.ctx.db.get_lecture(j.lecture_id).url
+            first_by_domain.setdefault(domain_of(url), url)
+        urls = list(first_by_domain.values())[:8]
+        if QMessageBox.information(
+                self, "Chrome 로그인",
+                "녹화용 Chrome 창을 엽니다.\n\n"
+                "평소 쓰는 Chrome은 보안 정책(Chrome 136 이상)상 프로그램이 제어할 수 없어서, "
+                "녹화는 이 앱 전용 Chrome으로 합니다.\n"
+                "열린 창에서 강의 사이트에 직접 로그인한 뒤 창을 닫아 주세요. "
+                "로그인은 다음부터 계속 유지됩니다.\n\n"
+                "(이 앱은 비밀번호나 쿠키를 읽거나 저장하지 않습니다)",
+                QMessageBox.Ok | QMessageBox.Cancel) != QMessageBox.Ok:
+            return
+        try:
+            self.login_proc = open_login_window(self.ctx.settings.chrome_profile, urls,
+                                                self.ctx.settings.browser_channel)
+        except (RuntimeError, OSError) as e:
+            QMessageBox.warning(self, "Chrome 로그인", str(e))
+            return
+        self._append_log("녹화용 Chrome 창을 열었습니다. 로그인한 뒤 창을 닫아 주세요.")
 
     # ---- run control ------------------------------------------------
     def _running(self) -> bool:
@@ -617,14 +637,11 @@ class BatchRecordingWindow(QMainWindow):
     def _start(self):
         if self._running() or not self._jobs():
             return
-        jobs = self._jobs()
-        blocked = [j for j in jobs if j.status in RUNNABLE_STATUSES
-                   and not self._any_allowed(self.ctx.db.get_lecture(j.lecture_id).url)]
-        if blocked and QMessageBox.question(
-                self, "허용 미확인", f"{len(blocked)}개 항목은 다운로드·녹화 허용이 확인되지 않았습니다.\n"
-                         "(Creative Commons 영상만 다운로드되고 나머지는 건너뜁니다) 계속할까요?"
-        ) != QMessageBox.Yes:
+        if self._login_window_open():
+            QMessageBox.information(self, "Chrome 로그인 창 닫기",
+                                    "로그인용 Chrome 창이 열려 있습니다. 로그인을 마쳤다면 그 창을 닫은 뒤 시작하세요.")
             return
+        jobs = self._jobs()
         opts = self._options()
         self.ctx.db.save_batch_options(self.batch_id, opts)
         for j in jobs:
@@ -665,6 +682,15 @@ class BatchRecordingWindow(QMainWindow):
             self._reload(); return
         if job.status == JobStatus.RUNNING and self.table.item(row, 6).text() == "0%":
             self.table.scrollToItem(self.table.item(row, 2))
+        if job.id in self._delete_ids and job.status in TERMINAL_STATUSES:
+            self._delete_ids.discard(job.id)
+            self.ctx.db.remove_job(job.id)
+            self._reload()
+            return
+        if job.id in self._requeue_ids and job.status in TERMINAL_STATUSES:
+            self._requeue_ids.discard(job.id)
+            self.ctx.db.reset_job(job.id)
+            job = self.ctx.db.get_job(job.id)
         self._fill_status(row, job)
         self._update_overall()
         if job.status in TERMINAL_STATUSES:
@@ -680,7 +706,7 @@ class BatchRecordingWindow(QMainWindow):
     def _on_state(self, state: str):
         running = state in ("running", "paused", "pausing")
         self.state = state
-        for widget in (self.new_button, self.settings_button, self.open_button):
+        for widget in (self.settings_button, self.open_button):
             widget.setEnabled(not running)
         self.btn_start.setVisible(not running)
         self.btn_skip.setVisible(running)
@@ -691,9 +717,21 @@ class BatchRecordingWindow(QMainWindow):
         self.btn_resume.setEnabled(state in ("paused", "pausing"))
         self.btn_skip.setEnabled(state == "running")
         self.btn_stop.setEnabled(running)
+        self.btn_restart.setText("↻  취소 후 다시 시작" if running else "↻  미완료 다시 시작")
+        self.btn_restart.setEnabled(not self._restart_after_stop)
         if state == "stopped":
+            self._requeue_ids.clear()
+            for jid in list(self._delete_ids):  # 취소 신호보다 먼저 멈춘 경우
+                self.ctx.db.remove_job(jid)
+            self._delete_ids.clear()
             self._reload()
             self._refresh()
+            if self._restart_after_stop:
+                self._restart_after_stop = False
+                self.btn_restart.setEnabled(True)
+                if self.thread is not None:
+                    self.thread.join(10)  # 'stopped' 직후 스레드가 정리될 때까지
+                self._reset_and_start()
         else:
             self._update_overall()
 

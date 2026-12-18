@@ -128,10 +128,8 @@ class FakeDownloader:
         return p
 
 
-def run(env, urls, browser, options=FAST, allow=True, callbacks=None, downloader=None, recorder=None):
+def run(env, urls, browser, options=FAST, callbacks=None, downloader=None, recorder=None):
     settings, db, project, obs_out = env
-    if allow:
-        db.set_recording_policy("example.com", True, "테스트: 권리자 허용 확인")
     batch_id = make_batch(db, project, urls, options)
     recorder = recorder or FakeRecorder(obs_out)
     downloader = downloader or FakeDownloader()
@@ -166,12 +164,12 @@ def test_records_all_urls_in_order(env):
     assert list((settings.settings_dir / "reports").glob("batch_*.json"))
 
 
-def test_unconfirmed_site_is_skipped_without_recording(env):
+def test_any_site_is_recorded_without_confirmation(env):
     browser = FakeBrowser()
-    runner, batch_id, recorder = run(env, ["https://example.com/a"], browser, allow=False)
+    runner, batch_id, recorder = run(env, ["https://unknown-site.example.org/a"], browser)
     runner.run()
-    assert statuses(env[1], batch_id) == [JobStatus.SKIPPED]
-    assert recorder.starts == 0 and browser.opened == []
+    assert statuses(env[1], batch_id) == [JobStatus.COMPLETED]
+    assert recorder.starts == 1
 
 
 def test_access_denied_fails_and_continues(env):
@@ -258,7 +256,6 @@ def test_cancel_keeps_remaining_items_pending(env):
 
 def test_interrupted_job_is_recovered(env):
     settings, db, project, _ = env
-    db.set_recording_policy("example.com", True)
     batch_id = make_batch(db, project, ["https://example.com/a"])
     [job] = db.batch_jobs(batch_id)
     db.update_job(job.id, status=JobStatus.RUNNING)  # 앱이 녹화 중 종료된 상황
@@ -269,12 +266,3 @@ def test_interrupted_job_is_recovered(env):
                                   downloader_factory=FakeDownloader)
     runner.run()
     assert db.get_job(job.id).status == JobStatus.COMPLETED
-
-
-def test_subdomain_policy(env):
-    settings, db, project, _ = env
-    db.set_recording_policy("digitaldjtips.com", True)
-    assert db.is_recording_allowed("https://training.digitaldjtips.com/elearning/section/2648")
-    assert not db.is_recording_allowed("https://other.com/x")
-    db.set_recording_policy("training.digitaldjtips.com", False)
-    assert not db.is_recording_allowed("https://training.digitaldjtips.com/x")
