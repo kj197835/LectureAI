@@ -184,6 +184,20 @@ class FakeObsClient:
     def get_current_program_scene(self):
         return self.NS(current_program_scene_name=self.current)
 
+    # 화면 캡처 소스의 모니터 선택 (OBS 33: 새 소스는 모니터가 비어 있음)
+    monitors = [{"itemName": "[캡쳐할 화면을 선택하십시오]", "itemValue": "DUMMY", "itemEnabled": True},
+                {"itemName": "DELL: 1920x1080 @ 1920,0", "itemValue": "MON2", "itemEnabled": True},
+                {"itemName": "LS28: 3840x2160 @ 0,0 (주 모니터)", "itemValue": "MON1", "itemEnabled": True}]
+
+    def get_input_settings(self, name):
+        return self.NS(input_settings=dict(getattr(self, "settings", {}).get(name, {})))
+
+    def get_input_properties_list_property_items(self, name, prop):
+        return self.NS(property_items=self.monitors)
+
+    def set_input_settings(self, name, settings, overlay):
+        self.__dict__.setdefault("settings", {}).setdefault(name, {}).update(settings)
+
 
 def make_rec(client):
     from lecture_manager.acquisition.obs_capture import ObsWebsocketRecorder
@@ -201,7 +215,7 @@ def test_setup_recording_scene_creates_dedicated_scene():
     assert c.scenes["장면"] == []  # 기존 장면은 그대로
     assert c.scenes[RECORDING_SCENE] == [SCREEN_SOURCE]  # 전역 데스크톱 오디오가 있으니 소리는 추가 안 함
     assert c.inputs[SCREEN_SOURCE] == "monitor_capture" and c.current == RECORDING_SCENE
-    assert len(done) == 3
+    assert len(done) == 4  # 장면 + 화면 캡처 + 모니터 선택 + 장면 전환
     # 두 번 눌러도 중복으로 만들지 않는다
     make_rec(c).setup_recording_scene()
     assert c.scenes[RECORDING_SCENE] == [SCREEN_SOURCE]
@@ -222,3 +236,25 @@ def test_setup_recording_scene_without_capture_kind():
 
     with pytest.raises(ObsUnavailableError):
         make_rec(FakeObsClient(kinds=("wasapi_output_capture",))).setup_recording_scene()
+
+
+def test_new_screen_source_gets_primary_monitor():
+    from lecture_manager.acquisition.obs_capture import RECORDING_SCENE, SCREEN_SOURCE
+
+    c = FakeObsClient()
+    done = make_rec(c).setup_recording_scene()
+    assert c.settings[SCREEN_SOURCE] == {"monitor_id": "MON1"}  # 빈 화면 녹화 방지
+    assert any("주 모니터" in d for d in done)
+
+
+def test_existing_blank_source_is_fixed_before_recording_but_user_choice_kept():
+    from lecture_manager.acquisition.obs_capture import RECORDING_SCENE, SCREEN_SOURCE
+
+    c = FakeObsClient()
+    c.scenes[RECORDING_SCENE] = [SCREEN_SOURCE]
+    c.inputs[SCREEN_SOURCE] = "monitor_capture"
+    c.current = RECORDING_SCENE
+    rec = make_rec(c)
+    assert rec.ensure_monitor_selected() == [(SCREEN_SOURCE, "LS28: 3840x2160 @ 0,0 (주 모니터)")]
+    c.settings[SCREEN_SOURCE]["monitor_id"] = "MON2"  # 사용자가 다른 모니터를 고름
+    assert rec.ensure_monitor_selected() == [] and c.settings[SCREEN_SOURCE]["monitor_id"] == "MON2"

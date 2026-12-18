@@ -7,7 +7,7 @@ import re
 from logging.handlers import RotatingFileHandler
 
 from lecture_manager.acquisition.obs_capture import ObsWebsocketRecorder
-from lecture_manager.acquisition.obs_setup import resolve_connection
+from lecture_manager.acquisition.obs_setup import connect_or_launch, resolve_connection
 from lecture_manager.browser.chrome_session import PlaywrightChromeController
 from lecture_manager.config import AppSettings, get_obs_password
 from lecture_manager.storage.db import Database
@@ -52,6 +52,11 @@ class AppContext:
         s = self.settings
         p = resolve_connection(s.obs_host, s.obs_port, get_obs_password(), s.obs_auto_detect)
         return ObsWebsocketRecorder(p.host, p.port, p.password, s.obs_scene, s.obs_timeout_seconds)
+
+    def connect_obs(self, recorder_factory, log_fn, cancelled=lambda: False):
+        """녹화 직전 OBS 연결. 이 PC 의 OBS 가 꺼져 있으면 직접 실행하고 연결될 때까지 기다린다."""
+        s = self.settings
+        return connect_or_launch(recorder_factory, s.obs_host, s.obs_path, log_fn, cancelled=cancelled)
 
     def make_browser(self) -> PlaywrightChromeController:
         return PlaywrightChromeController(self.settings.chrome_profile, self.settings.login_url_patterns,

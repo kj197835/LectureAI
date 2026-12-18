@@ -20,8 +20,9 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from lecture_manager.acquisition.obs_setup import LOCAL_HOSTS, find_obs, is_obs_running
 from lecture_manager.app_context import AppContext
-from lecture_manager.browser.chrome_session import open_login_window
+from lecture_manager.browser.chrome_session import SharedChrome
 from lecture_manager.domain.models import RUNNABLE_STATUSES, TERMINAL_STATUSES, AcquireMethod, BatchOptions, EndDetection, Job, JobStatus
 from lecture_manager.queue.batch_recording import BatchCallbacks, BatchRecordingRunner
 from lecture_manager.queue.url_list import parse_duration, parse_url_list
@@ -48,6 +49,8 @@ class _Bridge(QObject):
     log = Signal(str)
     attention = Signal(str)
     state = Signal(str)
+    obs_missing = Signal(str)
+    chrome_result = Signal(str)  # 로그인 창 열기 결과 (빈 문자열 = 성공)
 
 
 class ClickableLabel(QLabel):
@@ -213,11 +216,15 @@ class BatchRecordingWindow(QMainWindow):
         self.batch_id: int | None = ctx.db.latest_batch_id()
         self.runner: BatchRecordingRunner | None = None
         self.thread: threading.Thread | None = None
+        # 녹화용 Chrome 은 앱이 켜져 있는 동안 하나를 계속 쓴다 → 로그인한 창 그대로 녹화 (세션 로그인 유지)
+        self.chrome = SharedChrome(ctx.make_browser)
         self.bridge = _Bridge()
         self.bridge.job_updated.connect(self._on_job)
         self.bridge.log.connect(self._append_log)
         self.bridge.attention.connect(self._on_attention)
         self.bridge.state.connect(self._on_state)
+        self.bridge.obs_missing.connect(self._on_obs_missing)
+        self.bridge.chrome_result.connect(self._on_chrome_opened)
         self.setWindowTitle("LectureAI  ·  수집실")
         self.setWindowIcon(application_icon())
         self.resize(1200, 780)
@@ -815,17 +822,10 @@ class BatchRecordingWindow(QMainWindow):
     def _obs_test(self):
         ObsSetupDialog(self.ctx, self).exec()
 
-    def _login_window_open(self) -> bool:
-        proc = getattr(self, "login_proc", None)
-        return proc is not None and proc.poll() is None
-
     def _chrome_login(self):
         """녹화용 Chrome 프로필을 열어 사용자가 직접 로그인하게 한다 (한 번 로그인하면 유지)."""
         if self._running():
-            QMessageBox.information(self, "Chrome 로그인", "수집 중에는 녹화용 Chrome 창에서 바로 로그인하세요.")
-            return
-        if self._login_window_open():
-            QMessageBox.information(self, "Chrome 로그인", "로그인용 Chrome 창이 이미 열려 있습니다.")
+            QMessageBox.information(self, "Chrome 로그인", "수집 중에는 열려 있는 녹화용 Chrome 창에서 바로 로그인하세요.")
             return
         # 녹화가 필요할 수 있는 사이트마다 첫 강의 주소를 연다 (로그인 페이지로 자연스럽게 이동)
         first_by_domain: dict[str, str] = {}
@@ -838,18 +838,22 @@ class BatchRecordingWindow(QMainWindow):
                 "녹화용 Chrome 창을 엽니다.\n\n"
                 "평소 쓰는 Chrome은 보안 정책(Chrome 136 이상)상 프로그램이 제어할 수 없어서, "
                 "녹화는 이 앱 전용 Chrome으로 합니다.\n"
-                "열린 창에서 강의 사이트에 직접 로그인한 뒤 창을 닫아 주세요. "
-                "로그인은 다음부터 계속 유지됩니다.\n\n"
+                "열린 창에서 강의 사이트에 직접 로그인하세요.\n"
+                "로그인한 뒤 창을 닫지 말고 그대로 두면(최소화 가능) 그 창으로 녹화합니다.\n"
+                "'로그인 상태 유지'를 체크하면 창이나 앱을 닫아도 로그인이 남습니다.\n\n"
                 "(이 앱은 비밀번호나 쿠키를 읽거나 저장하지 않습니다)",
                 QMessageBox.Ok | QMessageBox.Cancel) != QMessageBox.Ok:
             return
-        try:
-            self.login_proc = open_login_window(self.ctx.settings.chrome_profile, urls,
-                                                self.ctx.settings.browser_channel)
-        except (RuntimeError, OSError) as e:
-            QMessageBox.warning(self, "Chrome 로그인", str(e))
+        self._append_log("녹화용 Chrome 창을 여는 중…")
+        future = self.chrome.open_for_login(urls)
+        future.add_done_callback(lambda f: self.bridge.chrome_result.emit(
+            "" if f.exception() is None else str(f.exception())))
+
+    def _on_chrome_opened(self, error: str):
+        if error:
+            QMessageBox.warning(self, "Chrome 로그인", error)
             return
-        self._append_log("녹화용 Chrome 창을 열었습니다. 로그인한 뒤 창을 닫아 주세요.")
+        self._append_log("녹화용 Chrome 창을 열었습니다. 로그인한 뒤 창을 닫지 말고 그대로 두세요.")
 
     # ---- run control ------------------------------------------------
     def _running(self) -> bool:
@@ -858,12 +862,10 @@ class BatchRecordingWindow(QMainWindow):
     def _start(self):
         if self._running() or not self._jobs():
             return
-        if self._login_window_open():
-            QMessageBox.information(self, "Chrome 로그인 창 닫기",
-                                    "로그인용 Chrome 창이 열려 있습니다. 로그인을 마쳤다면 그 창을 닫은 뒤 시작하세요.")
-            return
         jobs = self._jobs()
         opts = self._options()
+        if opts.method == AcquireMethod.RECORD and not self._obs_ready_or_skip():
+            return
         self.ctx.db.save_batch_options(self.batch_id, opts)
         for j in jobs:
             if j.status in RUNNABLE_STATUSES:
@@ -871,9 +873,11 @@ class BatchRecordingWindow(QMainWindow):
         self._reload()
         b = self.bridge
         cb = BatchCallbacks(on_job_update=b.job_updated.emit, on_log=b.log.emit,
-                            on_attention=b.attention.emit, on_state=b.state.emit)
+                            on_attention=b.attention.emit, on_state=b.state.emit,
+                            on_obs_missing=b.obs_missing.emit)
         self.runner = BatchRecordingRunner(self.ctx.db, self.ctx.settings, self.batch_id,
-                                           self.ctx.make_recorder, self.ctx.make_browser, cb)
+                                           self.ctx.make_recorder, self.chrome.controller, cb,
+                                           obs_connector=self.ctx.connect_obs)
         self.thread = threading.Thread(target=self.runner.run, name="batch-recording", daemon=True)
         self._on_state("running")
         self.thread.start()
@@ -920,6 +924,40 @@ class BatchRecordingWindow(QMainWindow):
     def _append_log(self, msg: str):
         self.log_view.appendPlainText(msg)
 
+    def _obs_installed(self) -> bool:
+        s = self.ctx.settings
+        if s.obs_host.strip().lower() not in LOCAL_HOSTS:
+            return True  # 다른 PC 의 OBS 는 여기서 설치 여부를 알 수 없다
+        return find_obs(s.obs_path) is not None or is_obs_running()
+
+    def _obs_ready_or_skip(self) -> bool:
+        """'녹화만' 으로 시작할 때 OBS 가 없으면 먼저 설치를 안내한다. 계속 진행하면 True."""
+        if self._obs_installed():
+            return True
+        box = QMessageBox(QMessageBox.Warning, "OBS 설치 필요",
+                          "이 PC에 OBS가 설치되어 있지 않습니다.\n"
+                          "강의를 녹화하려면 무료 녹화 프로그램 OBS Studio가 필요합니다.\n\n"
+                          "설치 안내를 열어 설치한 뒤 다시 시작하세요.", parent=self)
+        guide = box.addButton("설치 안내 열기", QMessageBox.AcceptRole)
+        box.addButton("취소", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is guide:
+            self._obs_test()
+        return False
+
+    def _on_obs_missing(self, msg: str):
+        """녹화가 필요한 강의를 만났는데 OBS 가 없을 때 (다운로드 항목은 계속 진행)."""
+        self.raise_(); self.activateWindow()
+        box = QMessageBox(QMessageBox.Warning, "OBS 설치 필요",
+                          "로그인이 필요한 강의는 화면을 녹화해야 하는데, 이 PC에 OBS가 설치되어 있지 않습니다.\n\n"
+                          "녹화가 필요한 강의는 '실패'로 표시하고, 공개 영상 다운로드는 계속합니다.\n"
+                          "OBS를 설치한 뒤 '미완료 다시 시작'을 누르면 녹화합니다.", parent=self)
+        guide = box.addButton("설치 안내 열기", QMessageBox.AcceptRole)
+        box.addButton("나중에", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is guide:
+            self._obs_test()
+
     def _on_attention(self, msg: str):
         self.raise_(); self.activateWindow()
         QMessageBox.warning(self, "확인 필요", msg)
@@ -962,4 +1000,8 @@ class BatchRecordingWindow(QMainWindow):
                 event.ignore(); return
             self.runner.cancel()
             self.thread.join(15)
+        try:
+            self.chrome.shutdown()  # 녹화용 Chrome 도 함께 닫는다
+        except Exception:
+            pass
         event.accept()

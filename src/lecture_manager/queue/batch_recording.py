@@ -32,7 +32,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from lecture_manager.acquisition.obs_capture import ObsUnavailableError, Recorder
+from lecture_manager.acquisition.obs_capture import ObsNotInstalledError, ObsUnavailableError, Recorder
 from lecture_manager.acquisition.public_download import (
     DownloadCancelledByUser, Downloader, DownloadProbeError, YtDlpDownloader,
 )
@@ -43,7 +43,7 @@ from lecture_manager.platform_utils import keep_awake
 from lecture_manager.media.probe import MediaInfo, MediaValidationError, probe_media, sha256_file
 from lecture_manager.storage.db import Database
 from lecture_manager.storage.paths import (
-    ensure_lecture_dirs, free_space_mb, lecture_dir, move_into_place, project_dir, safe_filename,
+    ensure_lecture_dirs, file_in_use, free_space_mb, lecture_dir, move_into_place, project_dir, safe_filename,
 )
 
 log = logging.getLogger(__name__)
@@ -79,6 +79,7 @@ class BatchCallbacks:
     on_log: Callable[[str], None] = lambda msg: None
     on_attention: Callable[[str], None] = lambda msg: None   # 사용자 조치 필요 (로그인 등)
     on_state: Callable[[str], None] = lambda state: None     # running / paused / stopped
+    on_obs_missing: Callable[[str], None] = lambda msg: None  # OBS 미설치 → 설치 안내 (한 번만)
 
 
 @dataclass
@@ -89,13 +90,22 @@ class RecordingResult:
     raw_path: Path
 
 
+def _connect_only(recorder_factory, log_fn, cancelled):
+    recorder = recorder_factory()
+    log_fn(recorder.connect())
+    return recorder
+
+
 class BatchRecordingRunner:
     def __init__(self, db: Database, settings: AppSettings, batch_id: int,
                  recorder_factory: Callable[[], Recorder],
                  browser_factory: Callable[[], BrowserController],
                  callbacks: BatchCallbacks | None = None,
                  probe: Callable[[Path], MediaInfo] = probe_media,
-                 downloader_factory: Callable[[], Downloader] | None = None):
+                 downloader_factory: Callable[[], Downloader] | None = None,
+                 obs_connector: Callable[..., Recorder] | None = None):
+        """obs_connector(recorder_factory, log_fn, cancelled) → 연결된 녹화기.
+        생략하면 연결만 시도한다 (AppContext.connect_obs 는 꺼져 있는 OBS 를 직접 실행한다)."""
         self.db, self.settings, self.batch_id = db, settings, batch_id
         self.recorder_factory, self.browser_factory = recorder_factory, browser_factory
         self.cb = callbacks or BatchCallbacks()
@@ -103,6 +113,8 @@ class BatchRecordingRunner:
         self.options: BatchOptions = db.batch_options(batch_id)
         self.downloader: Downloader = (downloader_factory or (lambda: YtDlpDownloader(self.options.max_height)))()
         self.recorder: Recorder | None = None
+        self.obs_connector = obs_connector or _connect_only
+        self._obs_missing: str | None = None
         self.browser: BrowserController | None = None
         self.current_job_id: int | None = None
         self._pause_requested = threading.Event()
@@ -349,9 +361,14 @@ class BatchRecordingRunner:
     # ---- record -----------------------------------------------------
     def _ensure_recording_tools(self) -> None:
         if self.recorder is None:
-            recorder = self.recorder_factory()
-            self._log(recorder.connect())  # 실패 시 ObsUnavailableError
-            self.recorder = recorder
+            if self._obs_missing:  # 이미 미설치로 확인됨 → 같은 안내를 반복하지 않고 바로 실패
+                raise ObsNotInstalledError(self._obs_missing)
+            try:  # 실패 시 ObsUnavailableError
+                self.recorder = self.obs_connector(self.recorder_factory, self._log, self._cancel.is_set)
+            except ObsNotInstalledError as e:
+                self._obs_missing = str(e)
+                self.cb.on_obs_missing(str(e))
+                raise
         if self.browser is None:
             browser = self.browser_factory()
             try:
@@ -527,13 +544,16 @@ class BatchRecordingRunner:
         return final
 
     def _wait_file_settled(self, path: Path) -> None:
-        """OBS 가 파일 쓰기를 끝낼 때까지(크기 변화 없음) 기다린다."""
-        deadline = time.monotonic() + 60
+        """OBS 가 파일 쓰기를 끝낼 때까지(크기 변화 없음 + 파일을 닫음) 기다린다.
+
+        OBS 는 녹화 종료 후에도 MP4 마무리(색인 기록) 동안 파일을 열어 두므로 크기만 보면 너무 일찍 옮기게 된다.
+        """
+        deadline = time.monotonic() + 120
         last = -1
         while time.monotonic() < deadline:
             if path.exists():
                 size = path.stat().st_size
-                if size == last and size > 0:
+                if size == last and size > 0 and not file_in_use(path):
                     return
                 last = size
             time.sleep(max(0.05, self.options.file_settle_seconds / 2))

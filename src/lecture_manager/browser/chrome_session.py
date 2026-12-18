@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import logging
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Protocol
 
 from lecture_manager.platform_utils import IS_MAC, IS_WINDOWS, clean_dll_search_for_children
 
@@ -112,47 +113,6 @@ _LOGIN_FORM_JS = """
 """
 
 
-def find_chrome(channel: str | None = "chrome") -> Path | None:
-    """설치된 Chrome(또는 Edge) 실행 파일 위치."""
-    import os
-
-    if channel == "msedge":
-        names = [r"Microsoft\Edge\Application\msedge.exe"]
-        mac = ["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
-    else:
-        names = [r"Google\Chrome\Application\chrome.exe"]
-        mac = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-               str(Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome")]
-    if IS_WINDOWS:
-        roots = [os.environ.get(v) for v in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")]
-        candidates = [Path(r) / n for r in roots if r for n in names]
-    elif IS_MAC:
-        candidates = [Path(p) for p in mac]
-    else:
-        import shutil
-
-        found = shutil.which("google-chrome") or shutil.which("chromium")
-        candidates = [Path(found)] if found else []
-    return next((p for p in candidates if p.exists()), None)
-
-
-def open_login_window(profile_dir: Path, urls: list[str], channel: str | None = "chrome"):
-    """앱 전용 Chrome 프로필을 일반 Chrome 창으로 연다. 사용자가 직접 로그인하면 그 로그인이 녹화 때도 유지된다.
-
-    평소 쓰는 Chrome 프로필은 Chrome 136+ 보안 정책상 자동 제어할 수 없으므로, 녹화용 프로필에 한 번 로그인해 두는 방식이다.
-    앱은 쿠키·비밀번호를 읽지 않는다. 반환값: subprocess.Popen
-    """
-    import subprocess
-
-    exe = find_chrome(channel)
-    if exe is None:
-        raise RuntimeError("Chrome을 찾을 수 없습니다. Google Chrome을 설치하세요.")
-    Path(profile_dir).mkdir(parents=True, exist_ok=True)
-    with clean_dll_search_for_children():
-        return subprocess.Popen([str(exe), f"--user-data-dir={profile_dir}", "--no-first-run",
-                                 "--no-default-browser-check", "--new-window", *urls])
-
-
 class PlaywrightChromeController:
     def __init__(self, profile_dir: Path, login_url_patterns: list[str] | None = None,
                  nav_timeout_ms: int = 60_000, channel: str | None = "chrome"):
@@ -189,9 +149,35 @@ class PlaywrightChromeController:
         except Exception as e:
             self._pw.stop()
             self._pw = None
-            raise RuntimeError("녹화용 Chrome을 시작하지 못했습니다. 'Chrome 로그인'으로 연 창이 남아 있으면 "
-                               f"닫은 뒤 다시 시도하세요. ({type(e).__name__})") from None
+            raise RuntimeError("녹화용 Chrome을 시작하지 못했습니다. 이 앱이 두 개 실행 중이거나 녹화용 Chrome 창이 "
+                               f"따로 남아 있으면 닫은 뒤 다시 시도하세요. ({type(e).__name__})") from None
+        self._closed = False
+        self._ctx.on("close", lambda *_: setattr(self, "_closed", True))  # 사용자가 Chrome 창을 닫음
         self._page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
+
+    def is_alive(self) -> bool:
+        """Chrome 이 아직 열려 있는지. 녹화에 쓸 탭이 닫혔으면 남은 탭(없으면 새 탭)으로 바꾼다."""
+        if self._ctx is None or getattr(self, "_closed", True):
+            return False
+        try:
+            if self._page is None or self._page.is_closed():
+                pages = [pg for pg in self._ctx.pages if not pg.is_closed()]
+                self._page = pages[0] if pages else self._ctx.new_page()
+                self._frame = None
+            self._page.evaluate("1")
+            return True
+        except Exception:
+            return False
+
+    def open_tabs(self, urls: list[str]) -> None:
+        """로그인용: 첫 주소는 현재 탭(비어 있으면)에, 나머지는 새 탭에 연다."""
+        for i, url in enumerate(urls):
+            page = self._page if i == 0 and self._page.url in ("about:blank", "") else self._ctx.new_page()
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=self.nav_timeout_ms)
+            except Exception as e:
+                log.info("로그인 페이지 열기 실패 (%s): %s", url, type(e).__name__)
+        self._page.bring_to_front()
 
     def open(self, url: str) -> str:
         page = self._page
@@ -270,3 +256,98 @@ class PlaywrightChromeController:
             except Exception:
                 pass
         self._ctx = self._pw = self._page = self._frame = None
+
+
+class SharedChrome:
+    """앱이 켜져 있는 동안 녹화용 Chrome 하나를 계속 열어 둔다 ('Chrome 로그인' 창 = 녹화 창).
+
+    로그인 상태 유지를 체크하지 않은 사이트의 로그인(세션 쿠키)은 Chrome 을 닫으면 사라지므로,
+    로그인한 그 창을 닫지 않고 녹화에 그대로 쓴다. 사용자가 창을 닫으면 다음에 다시 연다.
+    Playwright 동기 API 는 만든 스레드에서만 쓸 수 있어, 모든 호출을 전용 스레드 하나에서 실행한다.
+    """
+
+    def __init__(self, make_controller: Callable[[], "PlaywrightChromeController"]):
+        self._make = make_controller
+        self._ex = ThreadPoolExecutor(1, thread_name_prefix="recording-chrome")
+        self._ctl = None
+
+    def _run(self, fn, *args):
+        return self._ex.submit(fn, *args).result()
+
+    # ---- 전용 스레드에서 실행 ----
+    def _ensure(self):
+        if self._ctl is not None and self._ctl.is_alive():
+            return self._ctl
+        if self._ctl is not None:
+            self._ctl.close()
+            self._ctl = None
+        ctl = self._make()
+        ctl.start()
+        self._ctl = ctl
+        return ctl
+
+    def _open_login(self, urls):
+        self._ensure().open_tabs(urls)
+
+    def _is_open(self) -> bool:
+        return self._ctl is not None and self._ctl.is_alive()
+
+    def _shutdown(self):
+        if self._ctl is not None:
+            self._ctl.close()
+            self._ctl = None
+
+    # ---- 다른 스레드(UI·수집)에서 호출 ----
+    def open_for_login(self, urls: list[str]) -> Future:
+        """창을 열고(이미 열려 있으면 앞으로) 로그인 페이지를 띄운다. UI 가 멈추지 않도록 Future 를 돌려준다."""
+        return self._ex.submit(self._open_login, urls)
+
+    def is_open(self) -> bool:
+        return self._run(self._is_open)
+
+    def controller(self) -> "BrowserController":
+        """수집 실행기에 넘길 브라우저. close() 해도 창은 닫지 않는다."""
+        return _SharedChromeHandle(self)
+
+    def shutdown(self) -> None:
+        """앱 종료 시: Chrome 을 닫고 전용 스레드를 끝낸다. 여러 번 불러도 된다."""
+        if getattr(self, "_down", False):
+            return
+        self._down = True
+        try:
+            self._run(self._shutdown)
+        finally:
+            self._ex.shutdown(wait=False)
+
+
+class _SharedChromeHandle:
+    def __init__(self, shared: SharedChrome):
+        self._s = shared
+
+    def _call(self, name, *args):
+        return self._s._run(lambda: getattr(self._s._ensure(), name)(*args))
+
+    def start(self) -> None:
+        self._s._run(self._s._ensure)
+
+    def open(self, url: str) -> str:
+        return self._call("open", url)
+
+    def find_video(self, timeout: float) -> VideoState | None:
+        return self._call("find_video", timeout)
+
+    def play(self, fullscreen: bool) -> None:
+        self._call("play", fullscreen)
+
+    def video_state(self) -> VideoState | None:
+        return self._call("video_state")
+
+    def stop_video(self) -> None:
+        self._s._run(lambda: self._s._ctl and self._s._ctl.stop_video())
+
+    def close(self) -> None:
+        """수집이 끝나도 창은 열어 둔다 (로그인 유지). 재생 중인 영상만 멈춘다."""
+        try:
+            self.stop_video()
+        except Exception:
+            pass

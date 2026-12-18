@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -270,3 +271,63 @@ def describe(d: ObsDiagnosis) -> str:
                 + ("\nmacOS: 시스템 설정 → 개인정보 보호 및 보안 → 화면 기록에서 OBS를 허용해야 합니다." if IS_MAC else ""))
     scene = f" · 장면 '{d.scene}' (소스 {d.scene_sources}개)" if d.scene else ""
     return f"연결되었습니다. 녹화 준비 완료.\n{d.version}{scene}"
+
+
+# ---- 녹화 시작 시: 연결 → (안 되면) OBS 자동 실행 후 연결 ---------------------
+def connect_or_launch(make_recorder: Callable[[], object], host: str, custom_path: str | None = None,
+                      log_fn: Callable[[str], None] = lambda m: None, wait_seconds: float = 180,
+                      poll_seconds: float = 2, cancelled: Callable[[], bool] = lambda: False,
+                      sleep: Callable[[float], None] = time.sleep, config_dir: Path | None = None):
+    """연결된 녹화기를 돌려준다.
+
+    - 바로 연결되면 그대로 사용
+    - 이 PC 의 OBS 가 설치돼 있지만 꺼져 있으면: (WebSocket 이 꺼져 있으면 켜 두고) OBS 를 실행한 뒤
+      연결될 때까지 기다린다
+    - 설치돼 있지 않으면 ObsNotInstalledError, 그 밖에는 ObsUnavailableError
+    """
+    from lecture_manager.acquisition.obs_capture import ObsNotInstalledError, ObsUnavailableError
+
+    rec = make_recorder()
+    try:
+        log_fn(rec.connect())
+        return rec
+    except ObsUnavailableError as first:
+        if host.strip().lower() not in LOCAL_HOSTS:
+            raise  # 다른 PC 의 OBS 는 이 앱이 실행할 수 없다
+        error = first
+    running = is_obs_running()
+    exe = find_obs(custom_path)
+    if exe is None and not running:
+        raise ObsNotInstalledError("OBS가 설치되어 있지 않아 녹화할 수 없습니다. "
+                                   "OBS를 설치한 뒤 '미완료 다시 시작'을 누르세요. (공개 영상 다운로드는 OBS 없이 됩니다)")
+    ws = read_websocket_config(config_dir)
+    if running:
+        if ws is not None and not ws.enabled:
+            raise ObsUnavailableError("OBS의 WebSocket 서버가 꺼져 있습니다. OBS를 종료하면 자동으로 켜고 다시 실행합니다. "
+                                      "또는 OBS 메뉴 도구 → WebSocket 서버 설정에서 켜세요.")
+        log_fn("OBS가 실행 중이지만 아직 연결되지 않았습니다. 잠시 기다립니다…")
+    else:
+        if ws is not None and not ws.enabled:
+            enable_websocket(config_dir)
+            log_fn("OBS WebSocket 서버를 켰습니다 (녹화 제어에 필요)")
+        launch_obs(exe)
+        log_fn(f"OBS가 실행되어 있지 않아 직접 실행했습니다: {exe}")
+    start = time.monotonic()
+    deadline = start + wait_seconds
+    next_note = start + 20
+    while time.monotonic() < deadline and not cancelled():
+        sleep(poll_seconds)
+        if time.monotonic() >= next_note:  # OBS 는 PC 에 따라 시작에 1분 이상 걸리기도 한다 (인코더 확인)
+            log_fn(f"OBS가 아직 시작 중입니다… ({time.monotonic() - start:.0f}초)")
+            next_note += 20
+        rec = make_recorder()  # OBS 가 막 만든 WebSocket 설정(포트·비밀번호)을 다시 읽는다
+        try:
+            log_fn(rec.connect())
+            return rec
+        except ObsUnavailableError as e:
+            error = e
+    if ws is None and not running and read_websocket_config(config_dir) is not None:
+        raise ObsUnavailableError("OBS를 처음 실행했습니다. OBS 첫 실행 마법사를 마치고, "
+                                  "설정 → 'OBS 연결 도우미'에서 WebSocket을 켠 뒤 '미완료 다시 시작'을 누르세요.")
+    raise ObsUnavailableError(f"OBS를 실행했지만 {wait_seconds:.0f}초 안에 연결되지 않았습니다. "
+                              f"OBS 창에 열린 안내창이 있으면 닫고 '미완료 다시 시작'을 누르세요. ({error})")

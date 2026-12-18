@@ -19,12 +19,19 @@ AUDIO_SOURCE = "LectureAI 소리"
 # Windows: monitor_capture / macOS 13+: screen_capture (ScreenCaptureKit), 이전: display_capture / Linux
 SCREEN_CAPTURE_KINDS = ("monitor_capture", "screen_capture", "display_capture",
                         "pipewire-screen-capture-source", "xshm_input")
+# 화면 캡처 소스에서 '어느 모니터'를 고르는 설정 이름 (비어 있으면 아무것도 캡처되지 않음 → 빈 화면 녹화)
+MONITOR_PROPERTY = {"monitor_capture": "monitor_id", "screen_capture": "display_uuid", "display_capture": "display"}
+_UNSET_MONITOR = {None, "", "DUMMY"}
 DESKTOP_AUDIO_KINDS = ("wasapi_output_capture", "sck_audio_capture", "coreaudio_output_capture",
                        "pulse_output_capture")
 
 
 class ObsUnavailableError(Exception):
     pass
+
+
+class ObsNotInstalledError(ObsUnavailableError):
+    """이 PC 에 OBS 가 설치되어 있지 않음 → 설치 안내가 필요."""
 
 
 class Recorder(Protocol):
@@ -94,6 +101,8 @@ class ObsWebsocketRecorder:
                 raise ObsUnavailableError("이 OBS에서 사용할 수 있는 화면 캡처 소스를 찾지 못했습니다. OBS에서 직접 추가하세요.")
             self._add_source(c, scene, SCREEN_SOURCE, video_kind, inputs)
             done.append("화면 캡처(주 모니터) 추가")
+        for name, monitor in self.ensure_monitor_selected(scene):
+            done.append(f"'{name}' 캡처 모니터 선택: {monitor}")
 
         # 소리: OBS 전역 '데스크톱 오디오'가 있으면 모든 장면에 녹음되므로 추가하지 않는다.
         if not c.get_special_inputs().desktop1:
@@ -105,6 +114,35 @@ class ObsWebsocketRecorder:
         c.set_current_program_scene(scene)
         done.append(f"현재 장면을 '{scene}'(으)로 전환")
         return done
+
+    def ensure_monitor_selected(self, scene: str | None = None) -> list[tuple[str, str]]:
+        """장면의 화면 캡처 소스에 모니터가 지정되지 않았으면 주 모니터를 지정한다. [(소스, 모니터)] 반환.
+
+        OBS 33 은 소스를 만들 때 모니터를 자동으로 고르지 않아, 그대로 두면 빈 화면이 녹화된다.
+        사용자가 이미 고른 모니터는 바꾸지 않는다.
+        """
+        c = self._require()
+        scene = scene or self.scene or c.get_current_program_scene().current_program_scene_name
+        inputs = {i["inputName"]: i["inputKind"] for i in c.get_input_list().inputs}
+        fixed = []
+        for item in c.get_scene_item_list(scene).scene_items:
+            name = item["sourceName"]
+            prop = MONITOR_PROPERTY.get(inputs.get(name, ""))
+            if not prop:
+                continue
+            current = c.get_input_settings(name).input_settings.get(prop)
+            if current not in _UNSET_MONITOR:
+                continue
+            choices = [i for i in c.get_input_properties_list_property_items(name, prop).property_items
+                       if i.get("itemValue") not in _UNSET_MONITOR and i.get("itemEnabled", True)]
+            if not choices:
+                continue
+            primary = next((i for i in choices if any(k in i["itemName"] for k in ("주 모니터", "Primary", "primary"))),
+                           choices[0])
+            c.set_input_settings(name, {prop: primary["itemValue"]}, True)
+            log.info("OBS '%s' 캡처 모니터 지정: %s", name, primary["itemName"])
+            fixed.append((name, primary["itemName"]))
+        return fixed
 
     @staticmethod
     def _add_source(c, scene: str, name: str, kind: str, inputs: dict[str, str]) -> None:
@@ -119,6 +157,11 @@ class ObsWebsocketRecorder:
             c.set_current_program_scene(self.scene)
         if self.is_recording():
             raise ObsUnavailableError("OBS가 이미 녹화 중입니다. 다른 녹화를 먼저 종료하세요.")
+        try:  # 모니터가 비어 있는 화면 캡처 → 빈 화면 녹화 방지
+            if self.ensure_monitor_selected():
+                time.sleep(1.0)  # 캡처가 실제 화면을 받기 시작할 시간
+        except Exception as e:
+            log.warning("화면 캡처 모니터 확인 실패: %s", type(e).__name__)
         c.start_record()
         # 녹화가 실제로 시작될 때까지 잠시 확인
         deadline = time.monotonic() + 5

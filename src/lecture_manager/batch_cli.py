@@ -31,7 +31,8 @@ def _run_batch(ctx: AppContext, batch_id: int) -> int:
         on_attention=attention,
         on_job_update=lambda j: None,
     )
-    runner = BatchRecordingRunner(ctx.db, ctx.settings, batch_id, ctx.make_recorder, ctx.make_browser, cb)
+    runner = BatchRecordingRunner(ctx.db, ctx.settings, batch_id, ctx.make_recorder, ctx.make_browser, cb,
+                                  obs_connector=ctx.connect_obs)
     signal.signal(signal.SIGINT, lambda *_: runner.cancel())
     t = threading.Thread(target=runner.run, daemon=True)
     t.start()

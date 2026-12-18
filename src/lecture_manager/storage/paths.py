@@ -6,10 +6,15 @@ Windows 규칙(금지 문자·예약어)을 모든 OS 에 똑같이 적용하고
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import time
 import unicodedata
 from pathlib import Path
+from typing import Callable
+
+from lecture_manager.platform_utils import IS_WINDOWS
 
 _INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
@@ -55,12 +60,50 @@ def non_overwriting_path(target: Path) -> Path:
         i += 1
 
 
-def move_into_place(src: Path, dest: Path) -> Path:
-    """임시 위치(OBS 출력 폴더)의 파일을 최종 경로로 옮긴다. 같은 드라이브면 rename, 아니면 복사 후 삭제."""
+def file_in_use(path: Path) -> bool:
+    """Windows 에서 다른 프로그램(예: 녹화를 마무리하는 OBS)이 파일을 아직 열고 있으면 True.
+
+    이름을 잠깐 바꿔 보고 곧바로 되돌린다 (열려 있는 파일은 이름을 바꿀 수 없음).
+    macOS/Linux 는 열린 파일도 옮길 수 있으므로 항상 False.
+    """
+    if not IS_WINDOWS or not Path(path).exists():
+        return False
+    probe = Path(path).with_name(Path(path).name + ".inuse-check")
+    try:
+        os.rename(path, probe)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    os.rename(probe, path)
+    return False
+
+
+def move_into_place(src: Path, dest: Path, wait_seconds: float = 120,
+                    sleep: Callable[[float], None] = time.sleep) -> Path:
+    """임시 위치(OBS 출력 폴더)의 파일을 최종 경로로 옮긴다. 같은 드라이브면 rename, 아니면 복사 후 삭제.
+
+    원본이 아직 다른 프로그램에 열려 있으면(WinError 32) 반쯤 복사된 파일을 지우고 잠시 뒤 다시 시도한다.
+    """
     dest = non_overwriting_path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".part")
-    shutil.move(str(src), str(tmp))
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        try:
+            shutil.move(str(src), str(tmp))
+            break
+        except PermissionError:
+            if Path(src).exists():  # 원본이 남아 있으면 복사본은 불완전할 수 있으므로 버리고 다시
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            elif tmp.exists():  # 원본은 이미 옮겨졌다
+                break
+            if time.monotonic() >= deadline:
+                raise
+            sleep(2)
     tmp.replace(dest)
     return dest
 

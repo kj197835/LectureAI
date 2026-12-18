@@ -36,23 +36,6 @@ def test_browser_start_failure_pauses_instead_of_failing(env):
     assert statuses(env[1], batch_id) == [JobStatus.COMPLETED]
 
 
-def test_open_login_window_uses_app_profile(tmp_path, monkeypatch):
-    calls = []
-    monkeypatch.setattr(C, "find_chrome", lambda channel="chrome": Path("chrome.exe"))
-    monkeypatch.setattr("subprocess.Popen", lambda args, **kw: calls.append(args) or "proc")
-    profile = tmp_path / "chrome_profile"
-    assert C.open_login_window(profile, ["https://example.com/a"]) == "proc"
-    args = calls[0]
-    assert f"--user-data-dir={profile}" in args and args[-1] == "https://example.com/a"
-    assert profile.is_dir()
-
-
-def test_open_login_window_without_chrome(tmp_path, monkeypatch):
-    monkeypatch.setattr(C, "find_chrome", lambda channel="chrome": None)
-    with pytest.raises(RuntimeError):
-        C.open_login_window(tmp_path, [])
-
-
 @pytest.mark.skipif(not os.environ.get("RUN_BROWSER_TESTS"), reason="실제 Chrome 필요 (RUN_BROWSER_TESTS=1)")
 def test_login_form_page_is_not_recorded(tmp_path):
     page = tmp_path / "login.html"
