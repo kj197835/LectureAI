@@ -128,7 +128,7 @@ class YtDlpDownloader:
         if info is None:
             raise DownloadProbeError(DownloadProbeError.UNSUPPORTED, "영상 정보를 찾을 수 없습니다")
         if info.get("_type") == "playlist":
-            raise DownloadProbeError(DownloadProbeError.UNSUPPORTED,
+            raise DownloadProbeError(DownloadProbeError.UNAVAILABLE,
                                      "재생목록 URL 입니다 – 개별 영상 URL 을 넣어 주세요")
         if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
             raise DownloadProbeError(DownloadProbeError.UNAVAILABLE, "라이브/예정 방송은 다운로드하지 않습니다")

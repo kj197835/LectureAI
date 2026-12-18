@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from lecture_manager.platform_utils import default_root
+from lecture_manager.storage.paths import write_json
 
 OBS_PASSWORD_ENV = "OBS_WEBSOCKET_PASSWORD"
 KEYRING_SERVICE = "lecture_manager.obs"
@@ -76,7 +77,7 @@ class AppSettings:
             if data[key] is not None:
                 data[key] = str(data[key])
         path = self.settings_dir / "settings.json"
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_json(path, data)
         return path
 
 

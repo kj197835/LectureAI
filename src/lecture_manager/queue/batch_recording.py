@@ -32,7 +32,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from lecture_manager.acquisition.obs_capture import ObsNotInstalledError, ObsUnavailableError, Recorder
+from lecture_manager.acquisition.obs_capture import ObsNotInstalledError, ObsStateUnknown, ObsUnavailableError, Recorder
 from lecture_manager.acquisition.public_download import (
     DownloadCancelledByUser, Downloader, DownloadProbeError, YtDlpDownloader,
 )
@@ -43,7 +43,7 @@ from lecture_manager.platform_utils import keep_awake
 from lecture_manager.media.probe import MediaInfo, MediaValidationError, probe_media, sha256_file
 from lecture_manager.storage.db import Database
 from lecture_manager.storage.paths import (
-    ensure_lecture_dirs, file_in_use, free_space_mb, lecture_dir, move_into_place, project_dir, safe_filename,
+    ensure_lecture_dirs, file_in_use, free_space_mb, lecture_folder, move_into_place, project_dir, write_json,
 )
 
 log = logging.getLogger(__name__)
@@ -119,9 +119,12 @@ class BatchRecordingRunner:
         self.current_job_id: int | None = None
         self._pause_requested = threading.Event()
         self._skip = threading.Event()
+        self._requeue_job_id: int | None = None
+        self._last_progress = None
         self._cancel = threading.Event()
         self._wake = threading.Event()
         self._recording = False
+        self._recording_events: dict[int, list[dict]] = {}
 
     # ---- controls (다른 스레드에서 호출) ----------------------------
     def request_pause(self) -> None:
@@ -132,7 +135,8 @@ class BatchRecordingRunner:
         self._pause_requested.clear()
         self._wake.set()
 
-    def skip_current(self) -> None:
+    def skip_current(self, *, requeue=False) -> None:
+        self._requeue_job_id = self.current_job_id if requeue else None
         self._skip.set()
         self._wake.set()
 
@@ -177,6 +181,8 @@ class BatchRecordingRunner:
         self.cb.on_state("paused")
         self._log("대기열 일시정지됨 – '재개'를 누르면 계속합니다")
         while self._pause_requested.is_set() and not self._cancel.is_set():
+            if self._next_job() is None:
+                return
             self._wake.wait(0.5)
             self._wake.clear()
         self._skip.clear()  # 일시정지 중 눌린 건너뛰기는 무시
@@ -196,6 +202,7 @@ class BatchRecordingRunner:
             return self._run()
 
     def _run(self) -> dict:
+        self._recording_events.clear()
         self.cb.on_state("running")
         summary = {s.value: 0 for s in JobStatus}
         try:
@@ -207,9 +214,14 @@ class BatchRecordingRunner:
                 if job is None:
                     break
                 self._run_job_with_retry(job)
+                self.current_job_id = None
+                self._skip.clear()
+                self._requeue_job_id = None
                 if self._cancel.is_set():
                     break
-                if self._next_job() is not None and not self._pause_requested.is_set():
+                if self._next_job() is None:
+                    break
+                if not self._pause_requested.is_set():
                     try:
                         self._sleep(self.options.gap_seconds)
                     except _UserSkip:
@@ -222,10 +234,13 @@ class BatchRecordingRunner:
             self.cb.on_attention(f"연속 수집을 계속할 수 없습니다: {e}")
         finally:
             self._safe_stop_recording()
-            if self.browser:
-                self.browser.close()
-            if self.recorder:
-                self.recorder.disconnect()
+            for close in (self.browser.close if self.browser else None,
+                          self.recorder.disconnect if self.recorder else None):
+                if close:
+                    try:
+                        close()
+                    except Exception as e:
+                        self._log(f"연결 정리 오류: {type(e).__name__}")
             self.current_job_id = None
             self.cb.on_state("stopped")
         for job in self.db.batch_jobs(self.batch_id):
@@ -234,6 +249,14 @@ class BatchRecordingRunner:
         self._write_report(summary)
         return summary
 
+    def _finish_skip(self, job: Job):
+        # UI 신호가 처리되기 전에 다음 작업을 찾더라도 재대기 요청을 잃지 않는다.
+        if self._requeue_job_id == job.id:
+            self.db.reset_job(job.id)
+            self.cb.on_job_update(self.db.get_job(job.id))
+        else:
+            self._update(job.id, status=JobStatus.SKIPPED, message="사용자가 건너뜀")
+
     def _run_job_with_retry(self, job: Job) -> None:
         self.current_job_id = job.id
         attempts = job.attempts
@@ -241,6 +264,7 @@ class BatchRecordingRunner:
             self._log(f"[{job.position + 1}] 중단되었던 항목을 다시 녹화합니다")
         while True:
             attempts += 1
+            self._last_progress = None
             self._update(job.id, status=JobStatus.RUNNING, attempts=attempts, progress=0.0, error=None,
                          message=f"시도 {attempts}/{self.options.max_attempts}")
             try:
@@ -254,7 +278,7 @@ class BatchRecordingRunner:
                 self._log(f"사용자 조치 필요: {e}")
                 return
             except _UserSkip:
-                self._update(job.id, status=JobStatus.SKIPPED, message="사용자가 건너뜀")
+                self._finish_skip(job)
                 return
             except _UserCancel:
                 self._update(job.id, status=JobStatus.CANCELLED, message="사용자가 중지함")
@@ -265,10 +289,16 @@ class BatchRecordingRunner:
             except _Fatal as e:
                 self._update(job.id, status=JobStatus.FAILED, error=str(e), message=str(e))
                 return
+            except ObsStateUnknown as e:
+                self.cancel()
+                self._update(job.id, status=JobStatus.FAILED, error=str(e), message=str(e))
+                self.cb.on_attention(f"{e}\n다음 강의를 열지 않고 대기열을 중지했습니다.")
+                return
             except ObsUnavailableError as e:  # OBS 미설치/미실행: 재시도 없이 다음 항목(다운로드 등) 계속
                 self._update(job.id, status=JobStatus.FAILED, error=str(e), message=f"녹화 불가: {e}")
                 return
-            except (_Retryable, MediaValidationError, Exception) as e:
+            except Exception as e:
+                self._safe_stop_recording()
                 if not isinstance(e, (_Retryable, MediaValidationError)):
                     log.exception("예상치 못한 오류")
                 msg = str(e) if isinstance(e, _Retryable) else f"{type(e).__name__}: {e}"
@@ -276,10 +306,11 @@ class BatchRecordingRunner:
                     self._update(job.id, status=JobStatus.FAILED, error=msg, message=f"실패: {msg}")
                     return
                 self._log(f"[{job.position + 1}] 재시도 예정: {msg}")
+                self._update(job.id, message=f"3초 뒤 재시도 · {msg}")
                 try:
                     self._sleep(3)
                 except _UserSkip:
-                    self._update(job.id, status=JobStatus.SKIPPED, message="사용자가 건너뜀")
+                    self._finish_skip(job)
                     return
                 except _UserCancel:
                     self._update(job.id, status=JobStatus.CANCELLED, message="사용자가 중지함")
@@ -381,7 +412,10 @@ class BatchRecordingRunner:
         tag = f"[{job.position + 1}] {lecture.title or lecture.url}"
         opts = self.options
 
+        if opts.end_detection == EndDetection.DURATION and not lecture.expected_duration:
+            raise _Fatal("선택 항목에서 예상 길이를 설정한 뒤 다시 시작하세요.")
         self._check_disk(lecture)
+        self._update(job.id, message="OBS와 Chrome 준비 중")
         self._ensure_recording_tools()
 
         self._log(f"{tag}: 페이지 여는 중")
@@ -400,25 +434,32 @@ class BatchRecordingRunner:
         self._check_interrupt()
 
         mode = opts.end_detection
-        video: VideoState | None = None
-        if mode != EndDetection.DURATION:
-            video = self.browser.find_video(opts.video_wait_seconds)
-            if video and video.drm:
-                raise _Skip("DRM 보호 영상입니다 – 녹화하지 않습니다")
-            if video is None:
-                if mode == EndDetection.AUTO and lecture.expected_duration:
-                    self._log(f"{tag}: 영상 요소를 찾지 못해 예상 길이({lecture.expected_duration}s) 기준으로 녹화합니다")
-                    mode = EndDetection.DURATION
-                else:
-                    raise _Retryable("페이지에서 재생 가능한 영상을 찾지 못했습니다")
-        elif not lecture.expected_duration:
-            raise _Fatal("'예상 길이' 종료 방식에는 강의별 예상 길이가 필요합니다")
+        self._update(job.id, message="재생할 영상 확인 중")
+        video = self.browser.find_video(opts.video_wait_seconds)
+        self._check_interrupt()
+        if video and video.drm:
+            raise _Skip("DRM 보호 영상입니다 – 녹화하지 않습니다")
+        if video is None and mode != EndDetection.DURATION:
+            if mode == EndDetection.AUTO and lecture.expected_duration:
+                self._log(f"{tag}: 영상 요소를 찾지 못해 예상 길이({lecture.expected_duration}s) 기준으로 녹화합니다")
+                mode = EndDetection.DURATION
+            else:
+                raise _Retryable("페이지에서 재생 가능한 영상을 찾지 못했습니다")
 
         rec = self._record(job, lecture, video, mode, tag)
-        self._update(job.id, message="파일 검증 중")
+        self._update(job.id, message="OBS 파일 저장 완료 대기 중")
         self._wait_file_settled(rec.raw_path)
+        self._update(job.id, message="파일 검증 중")
         return self._finalize(job, lecture, rec.raw_path, "obs_recording", {"recording": {
             "started_at": rec.started_at, "ended_at": rec.ended_at, "end_reason": rec.end_reason}})
+
+    def _destination(self, lecture: Lecture) -> Path:
+        project = self.db.get_project(lecture.project_id)
+        parent = project_dir(self.settings.projects_dir, lecture.course or project.name, project.media_folder)
+        try:
+            return lecture_folder(parent, lecture.id, lecture.title or f"lecture_{lecture.id}")
+        except ValueError as e:
+            raise _Fatal(str(e)) from e
 
     def _check_disk(self, lecture: Lecture, known_bytes: int | None = None) -> None:
         if known_bytes:
@@ -426,42 +467,108 @@ class BatchRecordingRunner:
         else:
             need_media = (lecture.expected_duration or 3600) / 60 * self.settings.estimated_mb_per_minute
         need = need_media + self.settings.min_free_space_mb
-        project = self.db.get_project(lecture.project_id)  # 프로젝트별 폴더가 다른 드라이브일 수 있음
-        free = free_space_mb(project_dir(self.settings.projects_dir, project.name, project.media_folder))
+        free = free_space_mb(self._destination(lecture).parent)
         if free < need:
             raise _NeedsUser(f"저장 공간 부족: 여유 {free:,.0f} MB, 필요 약 {need:,.0f} MB. 공간 확보 후 '재개'를 누르세요.")
 
     def _record(self, job: Job, lecture: Lecture, video: VideoState | None, mode: EndDetection,
                 tag: str) -> RecordingResult:
         opts = self.options
-        self.recorder.start_recording()
+        prepare = getattr(self.browser, "prepare_video", None)
+        try:
+            if prepare:
+                prepare(opts.fullscreen)
+            self._check_interrupt()
+            self._update(job.id, message="OBS 녹화 시작 확인 중")
+            self.recorder.start_recording()
+        except Exception:
+            self._stop_playback()
+            raise
         self._recording = True
         started = datetime.now()
+        attempt = {"attempt": job.attempts, "started_at": started.isoformat(timespec="milliseconds"),
+                   "stop_confirmed": False}
+        self._recording_events.setdefault(job.id, []).append(attempt)
+        self._next_status_check = 0.0
+        try:
+            end_reason = self._play_and_wait(job, lecture, video, mode, tag)
+            self._update(job.id, message="OBS 녹화 종료 확인 중")
+            raw = self._stop_once()
+            attempt.update(stop_confirmed=True, end_reason=end_reason,
+                           ended_at=datetime.now().isoformat(timespec="milliseconds"))
+        finally:
+            if self._recording:
+                partial = self._abort_recording()
+                attempt.update(stop_confirmed=True, end_reason="interrupted", partial_path=str(partial),
+                               ended_at=datetime.now().isoformat(timespec="milliseconds"))
+            elif hasattr(self.browser, "hold_frame"):
+                self._stop_playback()
+        self._log(f"{tag}: 녹화 종료 ({end_reason})")
+        return RecordingResult(end_reason, attempt["started_at"], attempt["ended_at"], raw)
+
+    def _verify_active(self, force=False):
+        now = time.monotonic()
+        if not force and now < self._next_status_check:
+            return
+        self._next_status_check = now + 1
+        check = getattr(self.recorder, "check_recording", self.recorder.is_recording)
+        try:
+            active = check()
+        except ObsUnavailableError:
+            raise
+        except Exception as e:
+            raise ObsUnavailableError("OBS 상태 조회 실패. 연결을 확인하세요.") from e
+        if not active:
+            self._recording = False
+            if not hasattr(self.browser, "hold_frame"):
+                self._stop_playback()
+            raise ObsUnavailableError("OBS 녹화가 강의 도중 종료됐습니다. 출력 폴더와 저장 공간을 확인하세요.")
+
+    def _stop_once(self) -> Path:
+        # 종료 응답이 유실돼도 같은 요청을 다시 보내 다른 녹화를 끄지 않는다.
+        self._recording = False
+        try:
+            path = self.recorder.stop_recording()
+            if self.recorder.is_recording():
+                raise ObsStateUnknown("OBS가 여전히 녹화 중입니다. 직접 상태를 확인하세요.")
+            return Path(path)
+        except ObsUnavailableError:
+            raise
+        except Exception as e:
+            raise ObsStateUnknown("OBS 종료 응답을 확인할 수 없습니다. OBS 상태를 확인하세요.") from e
+
+    def _play_and_wait(self, job, lecture, video, mode, tag):
+        opts = self.options
+        self._verify_active(force=True)
         self._update(job.id, message="녹화 중")
         self._log(f"{tag}: 녹화 시작")
         self._sleep(opts.pre_roll_seconds)
+        self._verify_active(force=True)
 
         if mode == EndDetection.DURATION:
             try:
                 self.browser.play(opts.fullscreen)
             except Exception:
                 self._log(f"{tag}: 자동 재생 실패 – 브라우저에서 직접 재생해 주세요")
+                self._update(job.id, message="녹화 중 · Chrome에서 직접 재생하세요")
             end_reason = self._wait_duration(job, float(lecture.expected_duration))
         else:
             self.browser.play(opts.fullscreen)
             end_reason = self._wait_video_end(job, lecture, video)
 
-        self.browser.stop_video()
+        hold = getattr(self.browser, "hold_frame", self.browser.stop_video)
+        hold()
         self._sleep(opts.post_roll_seconds)
-        raw = self.recorder.stop_recording()
-        self._recording = False
-        self._log(f"{tag}: 녹화 종료 ({end_reason})")
-        return RecordingResult(end_reason, started.isoformat(timespec="seconds"),
-                               datetime.now().isoformat(timespec="seconds"), Path(raw))
+        self._verify_active(force=True)
+        return end_reason
 
     def _wait_duration(self, job: Job, total: float) -> str:
         start = time.monotonic()
         while True:
+            self._verify_active()
+            st = self.browser.video_state()
+            if st and st.drm:
+                raise _Skip("재생 중 DRM 보호가 감지되어 녹화를 중단했습니다.")
             elapsed = time.monotonic() - start
             if elapsed >= total:
                 return "expected_duration"
@@ -474,26 +581,32 @@ class BatchRecordingRunner:
         last_pos, last_move = -1.0, time.monotonic()
         last_play_attempt = 0.0
         while True:
-            self._sleep(opts.poll_interval_seconds)
+            self._sleep(min(opts.poll_interval_seconds, 0.25))
+            self._verify_active()
             st = self.browser.video_state()
             now = time.monotonic()
             duration = (st.duration if st and st.duration else None) or video.duration or lecture.expected_duration
             limit = (duration or 4 * 3600) + opts.end_margin_seconds
             if now - start > limit:
-                return "timeout"
+                raise _Fatal("제한 시간까지 재생 종료를 확인하지 못했습니다. 예상 길이와 재생 상태를 확인하세요.")
             if st is None:
                 if now - last_move > opts.stall_timeout_seconds:
                     raise _Retryable("영상 요소가 사라졌습니다 (페이지 이동 또는 플레이어 오류)")
                 continue
             if st.drm:
                 raise _Skip("재생 중 DRM 보호가 감지되었습니다 – 녹화하지 않습니다")
-            if st.ended or (duration and st.current_time >= duration - 0.5):
+            if st.ended:
                 return "video_ended"
             if duration:
                 self._progress(job, st.current_time / duration)
             if st.current_time > last_pos + 0.1:
                 last_pos, last_move = st.current_time, now
                 continue
+            # 일부 플레이어는 마지막 프레임에서 멈추기만 하고 ended 를 보내지 않는다.
+            # 플레이어가 알려 준 실제 길이(사용자 예상 길이 말고)의 끝 1.5초 안에서 멈춰 있으면 종료로 본다.
+            real = (st.duration or video.duration) if video else st.duration
+            if real and st.current_time >= real - 1.5 and now - last_move >= opts.end_hold_seconds:
+                return "video_ended"
             if st.paused and now - last_play_attempt > 10:  # 플레이어가 멈췄으면 한 번씩 재생 재시도
                 last_play_attempt = now
                 try:
@@ -505,21 +618,26 @@ class BatchRecordingRunner:
 
     def _progress(self, job: Job, value: float) -> None:
         value = max(0.0, min(0.99, value))
+        # 다운로드 콜백은 블록마다 오므로 화면에 보이는 백분율이 바뀔 때만 저장한다.
+        percent = round(value * 100)
+        if percent == self._last_progress:
+            return
+        self._last_progress = percent
         self.db.update_job(job.id, progress=value)
         self.cb.on_job_update(self.db.get_job(job.id))
 
     def _finalize(self, job: Job, lecture: Lecture, raw: Path, source_type: str, extra: dict) -> Path:
-        project = self.db.get_project(lecture.project_id)
-        title = lecture.title or f"lecture_{lecture.id}"
-        if project.media_folder or not lecture.course:
-            base = project_dir(self.settings.projects_dir, project.name, project.media_folder) / \
-                f"{lecture.id}_{safe_filename(title, 60)}"
-        else:  # 이전 버전에서 과정명을 넣어 추가한 강의
-            base = lecture_dir(self.settings.projects_dir, lecture.course, lecture.id, title)
-        dirs = ensure_lecture_dirs(base)
-        final = move_into_place(raw, dirs["source"] / f"original_video{raw.suffix.lower() or '.mkv'}")
-        info = self.probe(final)
-        digest = sha256_file(final)
+        base = self._destination(lecture)
+        self._check_interrupt()
+        info = self.probe(raw)
+        digest = sha256_file(raw)
+        self._check_interrupt()
+        try:
+            dirs = ensure_lecture_dirs(base)
+            final = move_into_place(raw, dirs["source"] / f"original_video{raw.suffix.lower() or '.mkv'}")
+        except OSError as e:
+            hint = f" OBS 원본 위치를 확인하세요. {raw}" if source_type == "obs_recording" else ""
+            raise _Fatal(f"저장 폴더와 쓰기 권한을 확인하세요. {base} ({e}){hint}") from e
         dupes = [a for a in self.db.find_assets_by_sha(digest)]
         asset = self.db.add_media_asset(lecture.id, str(final), source_type, info.size, info.duration,
                                         info.format, digest)
@@ -538,7 +656,10 @@ class BatchRecordingRunner:
             **extra,
             "warnings": warnings,
         }
-        (dirs["metadata"] / "lecture.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            write_json(dirs["metadata"] / "lecture.json", meta)
+        except OSError as e:
+            raise _Fatal(f"영상은 보관함에 저장했지만 강의 정보 저장에 실패했습니다. {final} ({e})") from e
         for w in warnings:
             self._log(f"[{job.position + 1}] 경고: {w}")
         return final
@@ -556,21 +677,31 @@ class BatchRecordingRunner:
                 if size == last and size > 0 and not file_in_use(path):
                     return
                 last = size
-            time.sleep(max(0.05, self.options.file_settle_seconds / 2))
+            self._sleep(max(0.05, self.options.file_settle_seconds / 2))
         if not path.exists():
-            raise MediaValidationError(f"OBS 녹화 파일을 찾을 수 없습니다: {path}")
+            raise _Fatal(f"OBS 녹화 파일을 찾을 수 없습니다. 출력 폴더를 확인하세요. {path}")
+        raise _Fatal(f"OBS가 파일 저장을 마치지 못했습니다. 출력 폴더에서 확인하세요. {path}")
+
+    def _stop_playback(self) -> None:
+        if self.browser:
+            try:
+                self.browser.stop_video()
+            except Exception as e:
+                self._log(f"브라우저 재생 중단 오류: {type(e).__name__}")
+
+    def _abort_recording(self) -> Path:
+        self._stop_playback()
+        path = self._stop_once()
+        self._log(f"녹화를 중단했습니다. 부분 녹화 파일(등록되지 않음): {path}")
+        return path
 
     def _safe_stop_recording(self) -> None:
-        if not self._recording or self.recorder is None:
-            return
-        self._recording = False
-        try:
-            if self.browser:
-                self.browser.stop_video()
-            path = self.recorder.stop_recording()
-            self._log(f"녹화를 중단했습니다. 부분 녹화 파일(등록되지 않음): {path}")
-        except Exception as e:
-            self._log(f"녹화 중단 중 오류: {type(e).__name__}")
+        if self._recording:
+            try:
+                self._abort_recording()
+            except Exception as e:
+                self.cancel()
+                self.cb.on_attention(f"OBS 녹화 중단 확인 필요: {e}")
 
     def _write_report(self, summary: dict) -> None:
         try:
@@ -582,8 +713,9 @@ class BatchRecordingRunner:
                 rows.append({"position": job.position + 1, "url": lec.url, "title": lec.title,
                              "status": job.status.value, "attempts": job.attempts, "message": job.message,
                              "error": job.error,
+                             "recordings": self._recording_events.get(job.id, []),
                              "files": [a.path for a in self.db.assets_for_lecture(lec.id)]})
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             path = out / f"batch_{self.batch_id}_{stamp}.json"
             path.write_text(json.dumps({"batch_id": self.batch_id, "summary": summary, "items": rows},
                                        ensure_ascii=False, indent=2), encoding="utf-8")

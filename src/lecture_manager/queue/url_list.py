@@ -22,6 +22,7 @@ class ParseResult:
     items: list[LectureInput] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     duplicates: list[str] = field(default_factory=list)
+    invalid_lines: list[int] = field(default_factory=list)
 
 
 def parse_duration(text: str) -> int | None:
@@ -30,23 +31,31 @@ def parse_duration(text: str) -> int | None:
     if not text:
         return None
     m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(m|min|분)?", text)
+    if len(text) > 32:
+        raise ValueError("예상 길이가 너무 깁니다.")
     if m:
-        return int(float(m.group(1)) * 60)
-    parts = text.split(":")
-    if all(p.isdigit() for p in parts) and 2 <= len(parts) <= 3:
+        seconds = int(float(m.group(1)) * 60)
+    elif re.fullmatch(r"\d+:[0-5]?\d(?::[0-5]?\d)?", text):
+        parts = text.split(":")
         nums = [int(p) for p in parts]
-        if len(nums) == 2:
-            return nums[0] * 60 + nums[1]
-        return nums[0] * 3600 + nums[1] * 60 + nums[2]
-    raise ValueError(f"길이 형식을 알 수 없습니다: {text!r}")
+        seconds = sum(n * 60**i for i, n in enumerate(reversed(nums)))
+    else:
+        raise ValueError(f"분 또는 분:초, 시:분:초로 입력하세요. 입력값 {text!r}")
+    if not 1 <= seconds <= 2**31 - 1:
+        raise ValueError("예상 길이는 1초 이상으로 입력하고 값이 너무 크지 않은지 확인하세요.")
+    return seconds
 
 
 def _valid_url(url: str) -> bool:
-    p = urlparse(url)
-    return p.scheme in ("http", "https") and bool(p.netloc)
+    try:
+        p = urlparse(url)
+        return (p.scheme in ("http", "https") and bool(p.hostname) and p.port != 0
+                and p.username is None and not any(c.isspace() for c in url))
+    except ValueError:
+        return False
 
 
-def parse_url_list(text: str, existing_urls: set[str] | None = None) -> ParseResult:
+def parse_url_list(text: str, existing_urls: set[str] | None = None, *, strict_duration=False) -> ParseResult:
     result = ParseResult()
     seen = {u.rstrip("/") for u in (existing_urls or set())}
     for no, raw in enumerate(text.splitlines(), start=1):
@@ -55,19 +64,23 @@ def parse_url_list(text: str, existing_urls: set[str] | None = None) -> ParseRes
             continue
         cols = [c.strip() for c in re.split(r"[\t|]", line)]
         url = cols[0]
-        if not _valid_url(url):
-            result.errors.append(f"{no}행: 올바른 http(s) URL이 아닙니다 → {url[:80]}")
+        if not _valid_url(url) or len(cols) > 3:
+            result.invalid_lines.append(no)
+            result.errors.append(f"{no}행: 주소와 구분자를 확인하세요. https://주소 | 제목 | 예상 길이")
             continue
         key = url.rstrip("/")
         if key in seen:
             result.duplicates.append(url)
             continue
-        seen.add(key)
         title = cols[1] if len(cols) > 1 else ""
         try:
             duration = parse_duration(cols[2]) if len(cols) > 2 else None
         except ValueError as e:
+            result.invalid_lines.append(no)
             result.errors.append(f"{no}행: {e}")
+            if strict_duration:
+                continue
             duration = None
+        seen.add(key)
         result.items.append(LectureInput(url=url, title=title, expected_duration=duration, line_no=no))
     return result

@@ -30,6 +30,10 @@ class ObsUnavailableError(Exception):
     pass
 
 
+class ObsStateUnknown(ObsUnavailableError):
+    """녹화가 끝났는지 확인할 수 없어 다음 강의를 열면 안 된다."""
+
+
 class ObsNotInstalledError(ObsUnavailableError):
     """이 PC 에 OBS 가 설치되어 있지 않음 → 설치 안내가 필요."""
 
@@ -153,27 +157,57 @@ class ObsWebsocketRecorder:
 
     def start_recording(self) -> None:
         c = self._require()
-        if self.scene:
-            c.set_current_program_scene(self.scene)
         if self.is_recording():
             raise ObsUnavailableError("OBS가 이미 녹화 중입니다. 다른 녹화를 먼저 종료하세요.")
+        if self.scene:
+            c.set_current_program_scene(self.scene)
         try:  # 모니터가 비어 있는 화면 캡처 → 빈 화면 녹화 방지
             if self.ensure_monitor_selected():
                 time.sleep(1.0)  # 캡처가 실제 화면을 받기 시작할 시간
         except Exception as e:
             log.warning("화면 캡처 모니터 확인 실패: %s", type(e).__name__)
-        c.start_record()
-        # 녹화가 실제로 시작될 때까지 잠시 확인
+        try:
+            c.start_record()
+        except Exception as e:
+            # 성공 응답이 없으면 다른 사람이 시작한 녹화를 종료하지 않는다.
+            raise ObsStateUnknown("OBS 녹화 시작 응답을 받지 못했습니다. OBS 상태를 확인하세요.") from e
+        try:
+            self._wait_active(True)
+        except Exception as e:
+            # 시작을 승인한 뒤 상태 확인만 실패한 경우에 한해 정리를 시도한다.
+            try:
+                c.stop_record()
+                self._wait_active(False)
+            except Exception as cleanup:
+                raise ObsStateUnknown("OBS 녹화 시작 및 종료 확인 실패. OBS에서 녹화 상태를 확인하세요.") from cleanup
+            raise ObsUnavailableError("녹화 시작을 확인하지 못해 OBS 녹화를 중지했습니다.") from e
+
+    def _wait_active(self, expected: bool) -> None:
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            if self.is_recording():
+        while True:
+            status = self._require().get_record_status()
+            if bool(status.output_active) == expected and not (expected and getattr(status, "output_paused", False)):
                 return
-            time.sleep(0.2)
-        raise ObsUnavailableError("OBS 녹화가 시작되지 않았습니다")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("OBS 상태 전환 시간 초과")
+            time.sleep(0.15)
+
+    def check_recording(self) -> bool:
+        status = self._require().get_record_status()
+        if getattr(status, "output_paused", False):
+            raise ObsUnavailableError("OBS에서 녹화가 일시정지되어 현재 강의를 중단했습니다.")
+        return bool(status.output_active)
 
     def stop_recording(self) -> Path:
-        resp = self._require().stop_record()
-        return Path(resp.output_path)
+        try:
+            resp = self._require().stop_record()
+            self._wait_active(False)
+        except Exception as e:
+            raise ObsStateUnknown("OBS 녹화 종료를 확인하지 못했습니다. OBS에서 녹화 상태를 확인하세요.") from e
+        path = getattr(resp, "output_path", None)
+        if not path or not str(path).strip():
+            raise ObsUnavailableError("녹화는 종료됐지만 OBS에서 파일 경로를 받지 못했습니다.")
+        return Path(path)
 
     def is_recording(self) -> bool:
         return bool(self._require().get_record_status().output_active)

@@ -57,6 +57,9 @@ QLabel#state { color:#b73c30; font-weight:bold; }
 QPushButton { background:#fffaf4; border:1px solid #dfc9bd; border-radius:8px;
               padding:7px 14px; font-weight:600; }
 QPushButton#nav { background:transparent; border:1px solid transparent; padding:9px 21px; }
+QPushButton#link { background:transparent; border:none; color:#973629; padding:2px 7px; }
+QPushButton#link:hover, QPushButton#link:focus { background:#ffdbc7; }
+QPushButton#link:disabled { color:#968078; }
 QPushButton:hover, QPushButton#nav:hover { background:#ffebdc; border-color:#ee9376; }
 QPushButton#primary, QPushButton#nav:checked { background:#e65b47; color:white; border-color:#d95442; }
 QPushButton#primary:hover { background:#cf4739; }

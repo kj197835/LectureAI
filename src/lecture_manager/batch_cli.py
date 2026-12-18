@@ -70,9 +70,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("resume", help="마지막 배치의 남은 항목 이어서 실행")
 
     args = p.parse_args(argv)
-    ctx = AppContext()
-
     if args.cmd == "obs-test":
+        ctx = AppContext()
         from lecture_manager.acquisition.obs_setup import describe, diagnose, install_command, DOWNLOAD_URL
 
         d = diagnose(ctx.settings.obs_host, ctx.make_recorder, ctx.settings.obs_path)
@@ -82,6 +81,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if d.connected else 1
 
     if args.cmd == "resume":
+        ctx = AppContext()
         batch_id = ctx.db.latest_batch_id()
         if batch_id is None:
             print("배치가 없습니다")
@@ -89,7 +89,12 @@ def main(argv: list[str] | None = None) -> int:
         return _run_batch(ctx, batch_id)
 
     # run
-    result = parse_url_list(args.url_file.read_text(encoding="utf-8-sig"))
+    try:
+        text = args.url_file.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as e:
+        print(f"[오류] UTF-8 URL 목록을 읽을 수 없습니다. {e}")
+        return 1
+    result = parse_url_list(text, strict_duration=True)
     for e in result.errors:
         print(f"[오류] {e}")
     for d in result.duplicates:
@@ -100,6 +105,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if args.dry_run:
         return 0
+    ctx = AppContext()
     project = ctx.db.ensure_project(args.project, str(ctx.settings.root_path))
     opts = BatchOptions(gap_seconds=args.gap, end_detection=EndDetection(args.end),
                         method=AcquireMethod(args.method),

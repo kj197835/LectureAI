@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
+from lecture_manager.storage.paths import write_json
 from lecture_manager.domain.models import (
     BatchOptions,
     Job,
@@ -133,6 +134,9 @@ class Database:
             return self._conn.execute(sql, params).fetchone()
 
     # ---- projects / lectures ----------------------------------------
+    def project_exists(self, name: str) -> bool:
+        return self._one("SELECT 1 FROM projects WHERE name = ?", (name,)) is not None
+
     def ensure_project(self, name: str, root_path: str) -> Project:
         row = self._one("SELECT * FROM projects WHERE name = ?", (name,))
         if row is None:
@@ -150,18 +154,28 @@ class Database:
     def set_project_folder(self, project_id: int, folder: str | None) -> None:
         self._exec("UPDATE projects SET media_folder = ? WHERE id = ?", (folder, project_id))
 
-    def move_asset_paths(self, old_dir: str, new_dir: str) -> int:
+    def move_asset_paths(self, old_dir: str, new_dir: str) -> list[Path]:
         """폴더 이름을 바꾼 뒤, 그 아래 파일들의 경로 기록을 새 폴더로 고친다."""
         old_prefix = old_dir.rstrip("\\/") + os.sep
         new_prefix = new_dir.rstrip("\\/") + os.sep
         rows = self._all("SELECT id, path FROM media_assets")
-        moved = 0
+        failed = []
         for r in rows:
             if r["path"].startswith(old_prefix):
-                self._exec("UPDATE media_assets SET path = ? WHERE id = ?",
-                           (new_prefix + r["path"][len(old_prefix):], r["id"]))
-                moved += 1
-        return moved
+                updated = new_prefix + r["path"][len(old_prefix):]
+                self._exec("UPDATE media_assets SET path = ? WHERE id = ?", (updated, r["id"]))
+                meta = Path(updated).parent.parent / "metadata" / "lecture.json"
+                if not meta.is_file():
+                    continue
+                try:
+                    data = json.loads(meta.read_text(encoding="utf-8"))
+                    if data["asset"]["id"] != r["id"]:
+                        continue  # 같은 강의의 이전 파일
+                    data["asset"]["path"] = updated
+                    write_json(meta, data)
+                except (OSError, ValueError, KeyError, TypeError):
+                    failed.append(meta)
+        return failed
 
     def get_project(self, project_id: int) -> Project:
         return Project(**dict(self._one("SELECT * FROM projects WHERE id = ?", (project_id,))))
@@ -241,17 +255,20 @@ class Database:
         """adapter = 수집 방식(auto/download/record). 생략하면 배치 옵션의 method."""
         batch = self.get_batch(batch_id)
         adapter = adapter or self.batch_options(batch_id).method.value
-        row = self._one("SELECT COALESCE(MAX(position), -1) AS p FROM jobs WHERE batch_id = ?", (batch_id,))
-        pos = row["p"] + 1
         jobs = []
-        for item in items:
-            lecture = self.add_lecture(batch["project_id"], item.url, item.title, course, item.expected_duration)
-            cur = self._exec(
-                "INSERT INTO jobs(lecture_id, adapter, status, updated_at, batch_id, position) VALUES (?,?,?,?,?,?)",
-                (lecture.id, adapter, JobStatus.PENDING.value, now(), batch_id, pos),
-            )
-            jobs.append(self.get_job(cur.lastrowid))
-            pos += 1
+        # 한 번에 붙여넣은 목록은 한 트랜잭션으로 저장한다. 중간 실패 시 고아 강의가 남지 않는다.
+        with self._lock, self._conn:
+            row = self._one("SELECT COALESCE(MAX(position), -1) AS p FROM jobs WHERE batch_id = ?", (batch_id,))
+            for pos, item in enumerate(items, row["p"] + 1):
+                lecture = self._conn.execute(
+                    "INSERT INTO lectures(project_id, title, url, course, expected_duration) VALUES (?,?,?,?,?)",
+                    (batch["project_id"], item.title, item.url, course, item.expected_duration),
+                )
+                cur = self._conn.execute(
+                    "INSERT INTO jobs(lecture_id, adapter, status, updated_at, batch_id, position) VALUES (?,?,?,?,?,?)",
+                    (lecture.lastrowid, adapter, JobStatus.PENDING.value, now(), batch_id, pos),
+                )
+                jobs.append(self.get_job(cur.lastrowid))
         return jobs
 
     def _job(self, row: sqlite3.Row) -> Job:
@@ -301,7 +318,12 @@ class Database:
         self._exec("UPDATE jobs SET adapter = ?, updated_at = ? WHERE id = ?", (adapter, now(), job_id))
 
     def remove_job(self, job_id: int) -> None:
-        self._exec("DELETE FROM jobs WHERE id = ?", (job_id,))
+        with self._lock, self._conn:
+            job = self._one("SELECT batch_id, position FROM jobs WHERE id = ?", (job_id,))
+            if job:
+                self._conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+                self._conn.execute("UPDATE jobs SET position=position-1 WHERE batch_id=? AND position>?",
+                                   (job["batch_id"], job["position"]))
 
     def reset_job(self, job_id: int) -> None:
         """실패/건너뜀 항목을 다시 대기 상태로."""

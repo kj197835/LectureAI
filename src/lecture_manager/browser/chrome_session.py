@@ -45,6 +45,8 @@ class BrowserController(Protocol):
     def start(self) -> None: ...
     def open(self, url: str) -> str: ...  # 페이지 제목 반환
     def find_video(self, timeout: float) -> VideoState | None: ...
+    def prepare_video(self, fullscreen: bool) -> None: ...
+    def hold_frame(self) -> None: ...
     def play(self, fullscreen: bool) -> None: ...
     def video_state(self) -> VideoState | None: ...
     def stop_video(self) -> None: ...
@@ -70,6 +72,7 @@ _FIND_JS = """
 
 _STATE_JS = """
 () => {
+  if (window.__lmEnded) return window.__lmEnded;
   const v = window.__lmVideo;
   if (!v || !v.isConnected) return null;
   return {
@@ -80,22 +83,58 @@ _STATE_JS = """
 }
 """
 
-_PLAY_JS = """
+_PREPARE_JS = """
 async (fullscreen) => {
   const v = window.__lmVideo;
-  if (!v) return 'no-video';
-  v.muted = false; v.volume = 1;
-  try { if (v.currentTime > 1) v.currentTime = 0; } catch (e) {}
+  if (!v || !v.isConnected) throw Error("영상이 사라졌습니다");
+  window.__lmGuard?.abort();
+  const guard = window.__lmGuard = new AbortController();
+  window.__lmEnded = null;
+  window.__lmPlaying = false;
+  // 같은 플레이어가 종료 직후 다음 영상을 자동 재생해도 첫 종료 이벤트를 보존한다.
+  document.addEventListener("ended", e => {
+    if (e.target !== v || !window.__lmPlaying) return;
+    window.__lmEnded = {
+      duration: Number.isFinite(v.duration) ? v.duration : null,
+      current_time: v.currentTime, paused: true, ended: true,
+      ready_state: v.readyState, drm: !!v.mediaKeys
+    };
+  }, {capture:true, signal:guard.signal});
+  document.addEventListener("play", e => {
+    if (e.target instanceof HTMLVideoElement && (window.__lmEnded || !window.__lmPlaying))
+      e.target.pause();
+  }, {capture:true, signal:guard.signal});
+  v.pause();
+  if (v.currentTime > 0 || v.ended) v.currentTime = 0;
   if (fullscreen && !document.fullscreenElement) {
     try { await v.requestFullscreen(); } catch (e) {}
   }
-  await v.play();
-  return 'ok';
+}
+"""
+
+_PLAY_JS = """
+async (fullscreen) => {
+  const v = window.__lmVideo;
+  if (!v || !v.isConnected) throw Error("영상이 사라졌습니다");
+  if (window.__lmEnded) return;
+  window.__lmPlaying = true;
+  v.muted = false; v.volume = 1;
+  if (fullscreen && !document.fullscreenElement) {
+    try { await v.requestFullscreen(); } catch (e) {}
+  }
+  let timer;
+  try {
+    await Promise.race([v.play(), new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error("재생 시작 시간 초과")), 10000);
+    })]);
+  } finally { clearTimeout(timer); }
 }
 """
 
 _STOP_JS = """
 async () => {
+  window.__lmGuard?.abort();
+  window.__lmEnded = null;
   const v = window.__lmVideo;
   if (v) { try { v.pause(); } catch (e) {} }
   if (document.fullscreenElement) { try { await document.exitFullscreen(); } catch (e) {} }
@@ -227,6 +266,11 @@ class PlaywrightChromeController:
                 return None
             time.sleep(1.0)
 
+    def prepare_video(self, fullscreen: bool) -> None:
+        self._page.bring_to_front()
+        if self._frame is not None:
+            self._frame.evaluate(_PREPARE_JS, fullscreen)
+
     def play(self, fullscreen: bool) -> None:
         if self._frame is None:
             raise RuntimeError("재생할 영상이 선택되지 않았습니다")
@@ -248,6 +292,11 @@ class PlaywrightChromeController:
                 self._frame.evaluate(_STOP_JS)
             except Exception:
                 pass
+
+    def hold_frame(self) -> None:
+        """후행 녹화 중에는 전체 화면을 유지한 채 다음 영상의 재생도 막는다."""
+        if self._frame is not None:
+            self._frame.evaluate("() => { window.__lmPlaying = false; window.__lmVideo?.pause(); }")
 
     def close(self) -> None:
         for closer in (lambda: self._ctx and self._ctx.close(), lambda: self._pw and self._pw.stop()):
@@ -335,6 +384,12 @@ class _SharedChromeHandle:
 
     def find_video(self, timeout: float) -> VideoState | None:
         return self._call("find_video", timeout)
+
+    def prepare_video(self, fullscreen: bool) -> None:
+        self._call("prepare_video", fullscreen)
+
+    def hold_frame(self) -> None:
+        self._call("hold_frame")
 
     def play(self, fullscreen: bool) -> None:
         self._call("play", fullscreen)

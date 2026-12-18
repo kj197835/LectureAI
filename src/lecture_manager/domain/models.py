@@ -95,6 +95,7 @@ class BatchOptions:
     end_margin_seconds: float = 60.0    # 길이 기반 최대 대기 여유
     video_wait_seconds: float = 30.0    # 페이지에서 <video>를 찾는 최대 시간
     stall_timeout_seconds: float = 120.0  # 재생 위치가 멈춘 채 지속되면 실패 처리
+    end_hold_seconds: float = 3.0  # 끝 1.5초 안에서 이만큼 멈춰 있으면 종료로 본다 (ended 를 안 보내는 플레이어)
     poll_interval_seconds: float = 1.0
     fullscreen: bool = True             # 재생 시 영상 전체화면 시도
     file_settle_seconds: float = 2.0    # OBS 파일 쓰기 완료 대기

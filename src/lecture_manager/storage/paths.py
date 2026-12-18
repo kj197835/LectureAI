@@ -6,18 +6,31 @@ Windows 규칙(금지 문자·예약어)을 모든 OS 에 똑같이 적용하고
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import time
 import unicodedata
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Callable
 
 from lecture_manager.platform_utils import IS_WINDOWS
 
 _INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+
+
+def write_json(path: Path, data: dict) -> None:
+    """저장 도중 실패해도 기존 설정과 강의 정보를 유지한다."""
+    with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+        staged = Path(temp.name)
+    try:
+        staged.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def safe_filename(name: str, max_len: int = 80, fallback: str = "untitled") -> str:
@@ -33,7 +46,20 @@ def safe_filename(name: str, max_len: int = 80, fallback: str = "untitled") -> s
 
 
 def lecture_dir(projects_dir: Path, course: str, lecture_id: int, title: str) -> Path:
-    return Path(projects_dir) / safe_filename(course, fallback="course") / f"{lecture_id}_{safe_filename(title, 60)}"
+    return lecture_folder(project_dir(projects_dir, course), lecture_id, title)
+
+
+def lecture_folder(parent: Path, lecture_id: int, title: str) -> Path:
+    """Windows에서 긴 루트 아래에도 결과·임시 파일이 들어가도록 폴더명만 줄인다."""
+    name = safe_filename(title, 60)
+    if IS_WINDOWS:
+        prefix = str(parent.absolute() / f"{lecture_id}_")
+        # UTF-16 코드 단위 기준으로 하위 폴더와 파일명에 35자를 남긴다.
+        budget = 224 - len(prefix.encode("utf-16-le")) // 2
+        if budget < 1:
+            raise ValueError("저장 경로가 너무 깁니다. 저장 폴더에서 더 짧은 경로를 지정하세요.")
+        name = name.encode("utf-16-le")[:2 * budget].decode("utf-16-le", errors="ignore").rstrip(". ") or "_"
+    return parent / f"{lecture_id}_{name}"
 
 
 def project_dir(projects_dir: Path, name: str, media_folder: str | None = None) -> Path:
@@ -87,7 +113,7 @@ def move_into_place(src: Path, dest: Path, wait_seconds: float = 120,
     """
     dest = non_overwriting_path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(dest.name + ".part")
+    tmp = non_overwriting_path(dest.with_name(dest.name + ".part"))
     deadline = time.monotonic() + wait_seconds
     while True:
         try:
