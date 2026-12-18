@@ -59,6 +59,23 @@ def test_ui_smoke(tmp_path, monkeypatch):
     w.table.selectRow(1)
     w._move(-1)
     assert w.table.item(0, 1).text() == "https://example.com/b"
+    from PySide6.QtCore import QTimer
+    from lecture_manager.ui.sunset import SunsetBanner
+
+    assert not w.findChild(SunsetBanner).art.isNull()
+    from PySide6.QtWidgets import QLabel
+    assert not w.windowIcon().pixmap(32, 32).isNull()
+    assert not w.findChild(QLabel, "appIcon").pixmap().isNull()
+    assert w.edit.isEnabled()
+    first = w.batch_id
+    QTimer.singleShot(0, w.input_dialog.reject)
+    w.new_button.click()
+    assert w.batch_id == first
+    w.tabs[2].click()
+    assert w.history.rowCount() == 1
+    w.open_button.click()
+    assert w.pages.currentIndex() == 0
+    assert w.table.rowCount() == 2
     w.close()
     ctx.db.close()
     root_logger = logging.getLogger()

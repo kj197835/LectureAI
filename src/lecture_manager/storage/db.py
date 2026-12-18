@@ -186,6 +186,21 @@ class Database:
         row = self._one("SELECT id FROM batches ORDER BY id DESC LIMIT 1")
         return row["id"] if row else None
 
+    def batch_history(self) -> list[dict]:
+        return [dict(row) for row in self._all("""
+            SELECT b.id, p.name AS project, b.created_at, COUNT(j.id) AS total,
+                   COUNT(CASE WHEN j.status='completed' THEN 1 END) AS completed
+            FROM batches b JOIN projects p ON p.id=b.project_id
+            LEFT JOIN jobs j ON j.batch_id=b.id GROUP BY b.id ORDER BY b.id DESC
+        """)]
+
+    def library(self) -> list[dict]:
+        return [dict(row) for row in self._all("""
+            SELECT a.*, p.name AS project, l.title
+            FROM media_assets a JOIN lectures l ON a.lecture_id=l.id
+            JOIN projects p ON p.id=l.project_id ORDER BY a.id DESC
+        """)]
+
     def batch_options(self, batch_id: int) -> BatchOptions:
         return BatchOptions.from_dict(json.loads(self.get_batch(batch_id)["options_json"]))
 

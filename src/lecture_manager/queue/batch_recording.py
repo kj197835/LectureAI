@@ -427,6 +427,7 @@ class BatchRecordingRunner:
         self.recorder.start_recording()
         self._recording = True
         started = datetime.now()
+        self._update(job.id, message="녹화 중")
         self._log(f"{tag}: 녹화 시작")
         self._sleep(opts.pre_roll_seconds)
 

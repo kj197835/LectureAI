@@ -20,6 +20,9 @@ class AppSettings:
     obs_port: int = 4455
     obs_scene: str | None = None  # 지정하면 녹화 시작 전에 이 장면으로 전환
     obs_timeout_seconds: float = 5.0
+    # 같은 PC의 OBS 라면 OBS 설정 파일에서 포트·비밀번호를 자동으로 읽는다 (직접 입력하면 False)
+    obs_auto_detect: bool = True
+    obs_path: str | None = None  # 기본 위치가 아닌 곳에 설치한 OBS 실행 파일
     chrome_profile_dir: Path | None = None  # None이면 <root>/settings/chrome_profile
     # Playwright 브라우저 채널: "chrome"(설치된 Chrome), "msedge", 또는 null(Playwright 내장 Chromium)
     browser_channel: str | None = "chrome"

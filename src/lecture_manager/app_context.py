@@ -7,6 +7,7 @@ import re
 from logging.handlers import RotatingFileHandler
 
 from lecture_manager.acquisition.obs_capture import ObsWebsocketRecorder
+from lecture_manager.acquisition.obs_setup import resolve_connection
 from lecture_manager.browser.chrome_session import PlaywrightChromeController
 from lecture_manager.config import AppSettings, get_obs_password
 from lecture_manager.storage.db import Database
@@ -49,7 +50,8 @@ class AppContext:
 
     def make_recorder(self) -> ObsWebsocketRecorder:
         s = self.settings
-        return ObsWebsocketRecorder(s.obs_host, s.obs_port, get_obs_password(), s.obs_scene, s.obs_timeout_seconds)
+        p = resolve_connection(s.obs_host, s.obs_port, get_obs_password(), s.obs_auto_detect)
+        return ObsWebsocketRecorder(p.host, p.port, p.password, s.obs_scene, s.obs_timeout_seconds)
 
     def make_browser(self) -> PlaywrightChromeController:
         return PlaywrightChromeController(self.settings.chrome_profile, self.settings.login_url_patterns,

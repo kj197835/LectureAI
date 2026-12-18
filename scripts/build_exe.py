@@ -49,6 +49,7 @@ def main() -> int:
         "--specpath", str(ROOT / "build"),
         # 지연 import 되는 모듈들
         "--collect-submodules", "lecture_manager",
+        "--collect-data", "lecture_manager",  # ui/sunset.png 등 리소스
         "--collect-submodules", "yt_dlp",
         "--collect-submodules", "keyring",
         "--hidden-import", "obsws_python",
@@ -61,6 +62,9 @@ def main() -> int:
         opts += ["--exclude-module", mod]
     if sys.platform == "darwin":
         opts += ["--osx-bundle-identifier", "com.lecturemanager.app"]
+    if sys.platform in ("win32", "darwin"):
+        icon = "lectureai.icns" if sys.platform == "darwin" else "lectureai.ico"
+        opts += ["--icon", str(ROOT / "src" / "lecture_manager" / "ui" / icon)]
 
     PyInstaller.__main__.run(opts)
 

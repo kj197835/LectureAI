@@ -13,6 +13,16 @@ from typing import Protocol
 log = logging.getLogger(__name__)
 
 
+RECORDING_SCENE = "LectureAI 녹화"
+SCREEN_SOURCE = "LectureAI 화면"
+AUDIO_SOURCE = "LectureAI 소리"
+# Windows: monitor_capture / macOS 13+: screen_capture (ScreenCaptureKit), 이전: display_capture / Linux
+SCREEN_CAPTURE_KINDS = ("monitor_capture", "screen_capture", "display_capture",
+                        "pipewire-screen-capture-source", "xshm_input")
+DESKTOP_AUDIO_KINDS = ("wasapi_output_capture", "sck_audio_capture", "coreaudio_output_capture",
+                       "pulse_output_capture")
+
+
 class ObsUnavailableError(Exception):
     pass
 
@@ -44,8 +54,8 @@ class ObsWebsocketRecorder:
         except Exception as e:  # 연결 거부, 인증 실패 등
             self._client = None
             raise ObsUnavailableError(
-                f"OBS({self.host}:{self.port})에 연결할 수 없습니다. OBS 실행 여부와 "
-                f"도구 → WebSocket 서버 설정을 확인하세요. ({type(e).__name__})"
+                f"OBS({self.host}:{self.port})에 연결할 수 없습니다. "
+                f"설정 → 'OBS 연결 도우미'에서 확인하세요. ({type(e).__name__})"
             ) from None
         info = f"OBS {v.obs_version} / obs-websocket {v.obs_web_socket_version}"
         log.info("OBS 연결: %s", info)
@@ -55,6 +65,53 @@ class ObsWebsocketRecorder:
         if self._client is None:
             raise ObsUnavailableError("OBS에 연결되어 있지 않습니다")
         return self._client
+
+    def scene_info(self) -> tuple[str, int]:
+        """(녹화될 장면 이름, 그 장면의 소스 개수). 소스가 0개면 검은 화면이 녹화된다."""
+        c = self._require()
+        name = self.scene or c.get_current_program_scene().current_program_scene_name
+        items = c.get_scene_item_list(name).scene_items
+        return name, len(items)
+
+    def setup_recording_scene(self, scene: str = RECORDING_SCENE) -> list[str]:
+        """녹화 전용 장면을 만들고(있으면 재사용) 화면 캡처·소리를 넣은 뒤 현재 장면으로 바꾼다.
+
+        사용자의 기존 장면은 건드리지 않는다. 한 일을 문장 목록으로 돌려준다.
+        """
+        c = self._require()
+        done: list[str] = []
+        if scene not in [s["sceneName"] for s in c.get_scene_list().scenes]:
+            c.create_scene(scene)
+            done.append(f"장면 '{scene}' 만들기")
+        items = c.get_scene_item_list(scene).scene_items
+        inputs = {i["inputName"]: i["inputKind"] for i in c.get_input_list().inputs}
+        kinds = set(c.get_input_kind_list(True).input_kinds)
+
+        video_kind = next((k for k in SCREEN_CAPTURE_KINDS if k in kinds), None)
+        has_video = any(inputs.get(i["sourceName"]) in SCREEN_CAPTURE_KINDS for i in items)
+        if not has_video:
+            if video_kind is None:
+                raise ObsUnavailableError("이 OBS에서 사용할 수 있는 화면 캡처 소스를 찾지 못했습니다. OBS에서 직접 추가하세요.")
+            self._add_source(c, scene, SCREEN_SOURCE, video_kind, inputs)
+            done.append("화면 캡처(주 모니터) 추가")
+
+        # 소리: OBS 전역 '데스크톱 오디오'가 있으면 모든 장면에 녹음되므로 추가하지 않는다.
+        if not c.get_special_inputs().desktop1:
+            audio_kind = next((k for k in DESKTOP_AUDIO_KINDS if k in kinds), None)
+            has_audio = any(inputs.get(i["sourceName"]) in DESKTOP_AUDIO_KINDS for i in items)
+            if audio_kind and not has_audio:
+                self._add_source(c, scene, AUDIO_SOURCE, audio_kind, inputs)
+                done.append("데스크톱 소리 추가")
+        c.set_current_program_scene(scene)
+        done.append(f"현재 장면을 '{scene}'(으)로 전환")
+        return done
+
+    @staticmethod
+    def _add_source(c, scene: str, name: str, kind: str, inputs: dict[str, str]) -> None:
+        if name in inputs:  # 이전에 만든 소스가 있으면 이 장면에 다시 붙인다
+            c.create_scene_item(scene, name, True)
+        else:
+            c.create_input(scene, name, kind, {}, True)
 
     def start_recording(self) -> None:
         c = self._require()

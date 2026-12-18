@@ -26,6 +26,9 @@ lecture-batch = "lecture_manager.batch_cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"lecture_manager.ui" = ["sunset.png", "lectureai.png", "lectureai.ico", "lectureai.icns"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "tests"]

@@ -1,0 +1,224 @@
+import json
+
+import pytest
+
+from lecture_manager.acquisition import obs_setup as S
+
+
+def write_cfg(tmp_path, **kw):
+    data = {"server_enabled": True, "server_port": 4455, "auth_required": True, "server_password": "s3cret",
+            "alerts_enabled": False, "first_load": False}
+    data.update(kw)
+    p = S.websocket_config_path(tmp_path)
+    p.parent.mkdir(parents=True)
+    p.write_text(json.dumps(data), encoding="utf-8")
+    return p
+
+
+class FakeRec:
+    def __init__(self, ok=True, sources=2):
+        self.ok, self.sources = ok, sources
+
+    def connect(self):
+        if not self.ok:
+            raise RuntimeError("refused")
+        return "OBS 31.0 / obs-websocket 5.5"
+
+    def scene_info(self):
+        return "장면", self.sources
+
+    def disconnect(self):
+        pass
+
+
+def test_read_config_and_password_not_in_repr(tmp_path):
+    write_cfg(tmp_path, server_port=4466)
+    cfg = S.read_websocket_config(tmp_path)
+    assert (cfg.enabled, cfg.port, cfg.auth_required, cfg.password) == (True, 4466, True, "s3cret")
+    assert "s3cret" not in repr(cfg)
+    assert S.read_websocket_config(tmp_path / "none") is None
+
+
+def test_resolve_connection_uses_obs_config_for_local(tmp_path):
+    write_cfg(tmp_path, server_port=4470)
+    p = S.resolve_connection("localhost", 4455, "old", True, tmp_path)
+    assert (p.port, p.password, p.source) == (4470, "s3cret", "obs_config")
+    assert "s3cret" not in repr(p)
+    # 인증 끔 → 비밀번호 없음
+    write_cfg(tmp_path / "b", auth_required=False)
+    assert S.resolve_connection("127.0.0.1", 4455, None, True, tmp_path / "b").password is None
+    # 직접 입력 모드 / 다른 PC → 설정값
+    assert S.resolve_connection("localhost", 4455, "old", False, tmp_path).source == "settings"
+    p = S.resolve_connection("192.168.0.5", 4500, "pw", True, tmp_path)
+    assert (p.host, p.port, p.password) == ("192.168.0.5", 4500, "pw")
+
+
+def test_enable_websocket_keeps_other_keys(tmp_path, monkeypatch):
+    monkeypatch.setattr(S, "is_obs_running", lambda: False)
+    path = write_cfg(tmp_path, server_enabled=False)
+    S.enable_websocket(tmp_path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["server_enabled"] is True and data["server_password"] == "s3cret"
+
+
+def test_enable_websocket_refuses_when_running_or_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(S, "is_obs_running", lambda: True)
+    write_cfg(tmp_path, server_enabled=False)
+    with pytest.raises(RuntimeError):
+        S.enable_websocket(tmp_path)
+    monkeypatch.setattr(S, "is_obs_running", lambda: False)
+    with pytest.raises(RuntimeError):
+        S.enable_websocket(tmp_path / "never_run")
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    state = {"exe": tmp_path / "obs64.exe", "running": True}
+    monkeypatch.setattr(S, "find_obs", lambda custom=None: state["exe"])
+    monkeypatch.setattr(S, "is_obs_running", lambda: state["running"])
+    return state
+
+
+def test_diagnose_steps(tmp_path, env):
+    # 미설치
+    env.update(exe=None, running=False)
+    d = S.diagnose("localhost", FakeRec, config_dir=tmp_path)
+    assert d.next_step == S.STEP_INSTALL and "설치" in S.describe(d)
+    # 설치됨, 미실행
+    env.update(exe=tmp_path / "obs64.exe")
+    write_cfg(tmp_path)
+    assert S.diagnose("localhost", FakeRec, config_dir=tmp_path).next_step == S.STEP_LAUNCH
+    # WebSocket 꺼짐
+    write_cfg(tmp_path / "off", server_enabled=False)
+    env.update(running=True)
+    assert S.diagnose("localhost", FakeRec, config_dir=tmp_path / "off").next_step == S.STEP_ENABLE
+    # 실행 중인데 연결 실패
+    d = S.diagnose("localhost", lambda: FakeRec(ok=False), config_dir=tmp_path)
+    assert d.next_step == S.STEP_CONNECT and "refused" in S.describe(d)
+    # 연결됐지만 장면이 비어 있음
+    assert S.diagnose("localhost", lambda: FakeRec(sources=0), config_dir=tmp_path).next_step == S.STEP_SCENE
+    # 정상
+    d = S.diagnose("localhost", FakeRec, config_dir=tmp_path)
+    assert d.next_step == S.STEP_OK and d.connected
+
+
+def test_diagnose_remote_skips_local_checks(tmp_path, env):
+    env.update(exe=None, running=False)
+    d = S.diagnose("192.168.0.5", lambda: FakeRec(ok=False), config_dir=tmp_path)
+    assert d.next_step == S.STEP_CONNECT and not d.local
+
+
+def test_dialog_smoke(tmp_path, monkeypatch, env):
+    pytest.importorskip("PySide6")
+    import logging
+    import os
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", os.environ.get("QT_QPA_PLATFORM", "offscreen"))
+    from PySide6.QtWidgets import QApplication
+
+    from lecture_manager.app_context import AppContext
+    from lecture_manager.config import AppSettings
+    from lecture_manager.ui.obs_setup_dialog import ObsSetupDialog
+
+    QApplication.instance() or QApplication([])
+    env.update(exe=None, running=False)
+    ctx = AppContext(AppSettings(root_path=tmp_path / "root"))
+    try:
+        dlg = ObsSetupDialog(ctx)
+        dlg._show(S.diagnose("localhost", FakeRec, config_dir=tmp_path))  # 미설치
+        assert not dlg.b_download.isHidden() and dlg.b_launch.isHidden()
+        env.update(exe=tmp_path / "obs64.exe")
+        write_cfg(tmp_path)
+        dlg._show(S.diagnose("localhost", FakeRec, config_dir=tmp_path))  # 미실행
+        assert dlg.b_download.isHidden() and not dlg.b_launch.isHidden()
+        dlg.close()
+    finally:
+        ctx.db.close()
+        root_logger = logging.getLogger()
+        for h in list(root_logger.handlers):
+            if getattr(h, "baseFilename", "").startswith(str(tmp_path)):
+                h.close()
+                root_logger.removeHandler(h)
+
+
+class FakeObsClient:
+    """obsws-python ReqClient 흉내: 장면·입력만 기억한다."""
+
+    def __init__(self, desktop_audio="데스크탑 오디오", kinds=("monitor_capture", "wasapi_output_capture")):
+        from types import SimpleNamespace as NS
+
+        self.NS = NS
+        self.scenes = {"장면": []}
+        self.inputs = {"데스크탑 오디오": "wasapi_output_capture"} if desktop_audio else {}
+        self.desktop_audio, self.kinds, self.current = desktop_audio, list(kinds), "장면"
+
+    def get_scene_list(self):
+        return self.NS(scenes=[{"sceneName": n} for n in self.scenes])
+
+    def create_scene(self, name):
+        self.scenes[name] = []
+
+    def get_scene_item_list(self, name):
+        return self.NS(scene_items=[{"sourceName": s} for s in self.scenes[name]])
+
+    def get_input_list(self, kind=None):
+        return self.NS(inputs=[{"inputName": n, "inputKind": k} for n, k in self.inputs.items()])
+
+    def get_input_kind_list(self, unversioned):
+        return self.NS(input_kinds=self.kinds)
+
+    def get_special_inputs(self):
+        return self.NS(desktop1=self.desktop_audio)
+
+    def create_input(self, scene, name, kind, settings, enabled):
+        assert name not in self.inputs
+        self.inputs[name] = kind
+        self.scenes[scene].append(name)
+
+    def create_scene_item(self, scene, name, enabled=None):
+        self.scenes[scene].append(name)
+
+    def set_current_program_scene(self, name):
+        self.current = name
+
+    def get_current_program_scene(self):
+        return self.NS(current_program_scene_name=self.current)
+
+
+def make_rec(client):
+    from lecture_manager.acquisition.obs_capture import ObsWebsocketRecorder
+
+    rec = ObsWebsocketRecorder()
+    rec._client = client
+    return rec
+
+
+def test_setup_recording_scene_creates_dedicated_scene():
+    from lecture_manager.acquisition.obs_capture import RECORDING_SCENE, SCREEN_SOURCE
+
+    c = FakeObsClient()
+    done = make_rec(c).setup_recording_scene()
+    assert c.scenes["장면"] == []  # 기존 장면은 그대로
+    assert c.scenes[RECORDING_SCENE] == [SCREEN_SOURCE]  # 전역 데스크톱 오디오가 있으니 소리는 추가 안 함
+    assert c.inputs[SCREEN_SOURCE] == "monitor_capture" and c.current == RECORDING_SCENE
+    assert len(done) == 3
+    # 두 번 눌러도 중복으로 만들지 않는다
+    make_rec(c).setup_recording_scene()
+    assert c.scenes[RECORDING_SCENE] == [SCREEN_SOURCE]
+    assert make_rec(c).scene_info() == (RECORDING_SCENE, 1)
+
+
+def test_setup_recording_scene_adds_audio_and_reuses_source():
+    from lecture_manager.acquisition.obs_capture import AUDIO_SOURCE, RECORDING_SCENE, SCREEN_SOURCE
+
+    c = FakeObsClient(desktop_audio=None)
+    c.inputs[SCREEN_SOURCE] = "monitor_capture"  # 예전에 만든 소스가 남아 있음
+    make_rec(c).setup_recording_scene()
+    assert c.scenes[RECORDING_SCENE] == [SCREEN_SOURCE, AUDIO_SOURCE]
+
+
+def test_setup_recording_scene_without_capture_kind():
+    from lecture_manager.acquisition.obs_capture import ObsUnavailableError
+
+    with pytest.raises(ObsUnavailableError):
+        make_rec(FakeObsClient(kinds=("wasapi_output_capture",))).setup_recording_scene()

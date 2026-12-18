@@ -8,20 +8,26 @@ from __future__ import annotations
 
 import threading
 
-from PySide6.QtCore import QObject, Qt, Signal
+from dataclasses import replace
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QSize, Qt, Signal, QUrl
+from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
-    QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
-    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QSplitter, QTableWidget,
+    QFormLayout, QMenu, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
+    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QStackedWidget, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from lecture_manager.acquisition.obs_capture import ObsUnavailableError
 from lecture_manager.app_context import AppContext
-from lecture_manager.domain.models import AcquireMethod, BatchOptions, EndDetection, Job, JobStatus
+from lecture_manager.domain.models import RUNNABLE_STATUSES, TERMINAL_STATUSES, AcquireMethod, BatchOptions, EndDetection, Job, JobStatus
 from lecture_manager.queue.batch_recording import BatchCallbacks, BatchRecordingRunner
 from lecture_manager.queue.url_list import parse_duration, parse_url_list
 from lecture_manager.storage.db import domain_of
+
+from lecture_manager.ui.obs_setup_dialog import ObsSetupDialog
+from lecture_manager.ui.sunset import STYLE, SunsetBanner, application_icon, button
 
 STATUS_KO = {
     JobStatus.PENDING: "대기", JobStatus.RUNNING: "진행 중", JobStatus.PAUSED: "일시정지",
@@ -106,66 +112,257 @@ class BatchRecordingWindow(QMainWindow):
         self.bridge.log.connect(self._append_log)
         self.bridge.attention.connect(self._on_attention)
         self.bridge.state.connect(self._on_state)
-        self.setWindowTitle("AI Lecture Manager – 연속 수집")
+        self.setWindowTitle("LectureAI  ·  수집실")
+        self.setWindowIcon(application_icon())
         self.resize(1200, 780)
+        self.state = "stopped"
         self._build()
-        self._reload()
         self._on_state("stopped")
 
     # ---- layout -----------------------------------------------------
     def _build(self):
-        central = QWidget(); root = QVBoxLayout(central)
+        self.setStyleSheet(STYLE)
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        nav = QHBoxLayout()
+        nav.setContentsMargins(32, 12, 32, 12)
+        logo = QLabel(objectName="appIcon")
+        logo.setPixmap(self.windowIcon().pixmap(QSize(36, 36), self.devicePixelRatioF()))
+        nav.addWidget(logo)
+        nav.addWidget(QLabel("LectureAI", objectName="brand"))
+        nav.addSpacing(34)
+        self.pages = QStackedWidget()
+        self.tabs = []
+        for index, title in enumerate(("수집실", "보관함", "작업 기록")):
+            tab = button(title, lambda _, i=index: self._navigate(i), "nav")
+            tab.setCheckable(True)
+            nav.addWidget(tab)
+            self.tabs.append(tab)
+        self.tabs[0].setChecked(True)
+        nav.addStretch()
+        self.settings_button = button("설정", self._settings, "nav")
+        nav.addWidget(self.settings_button)
+        root.addLayout(nav)
+        root.addWidget(self.pages, 1)
 
-        top = QHBoxLayout()
-        self.project = QLineEdit("Default"); self.project.setPlaceholderText("프로젝트")
-        self.course = QLineEdit(); self.course.setPlaceholderText("과정명 (폴더명, 비우면 프로젝트명)")
-        new_batch = QPushButton("새 목록"); new_batch.clicked.connect(self._new_batch)
-        policy = QPushButton("사이트 허용 관리"); policy.clicked.connect(self._policy)
-        obs = QPushButton("OBS 연결 테스트"); obs.clicked.connect(self._obs_test)
-        for w in (QLabel("프로젝트"), self.project, QLabel("과정"), self.course, new_batch, policy, obs):
-            top.addWidget(w)
-        root.addLayout(top)
+        studio = QWidget()
+        self.pages.addWidget(studio)
+        layout = QVBoxLayout(studio)
+        layout.setContentsMargins(0, 0, 0, 0)
+        banner = SunsetBanner()
+        layout.addWidget(banner)
+        hero = QVBoxLayout(banner)
+        hero.setContentsMargins(36, 18, 0, 18)
+        hero.addWidget(QLabel("프로젝트", objectName="muted"))
+        self.heading = QLabel(objectName="title")
+        self.current = QLabel(objectName="current")
+        for label in (self.heading, self.current):
+            label.setTextFormat(Qt.PlainText)
+            label.setFixedWidth(398)
+        hero.addWidget(self.heading)
+        self.summary = QLabel()
+        hero.addWidget(self.summary)
+        self.overall = QProgressBar()
+        self.overall.setFixedSize(340, 10)
+        self.overall.setTextVisible(False)
+        hero.addWidget(self.overall)
+        hero.addWidget(self.current)
+        self.state_label = QLabel(objectName="state")
+        hero.addWidget(self.state_label)
+        ctrl = QHBoxLayout()
+        self.btn_start = button("▶  연속 수집 시작", self._start, "primary")
+        self.btn_pause = button("현재 항목 후 일시정지", self._pause, "primary")
+        self.btn_resume = button("재개", self._resume, "primary")
+        self.btn_skip = button("건너뛰기", self._skip)
+        self.btn_stop = button("중지", self._stop)
+        for b in (self.btn_start, self.btn_pause, self.btn_resume, self.btn_skip, self.btn_stop):
+            ctrl.addWidget(b)
+        ctrl.addStretch()
+        hero.addLayout(ctrl)
 
-        split = QSplitter(Qt.Vertical)
-        # 입력
-        inp = QGroupBox("URL 추가 – 한 줄에 하나 (선택: URL | 제목 | 예상 길이(분 또는 mm:ss))")
-        il = QVBoxLayout(inp)
+        queue = QVBoxLayout()
+        queue.setContentsMargins(32, 12, 32, 18)
+        layout.addLayout(queue, 1)
+        tools = QHBoxLayout()
+        self.add_button = button("＋ URL 추가", self._show_input, "outline")
+        tools.addWidget(self.add_button)
+        self.new_button = button("새 목록", self._new_batch)
+        tools.addWidget(self.new_button)
+        tools.addStretch()
+        tools.addWidget(button("사이트 허용 관리", self._policy))
+        self.edit = QPushButton("선택 항목")
+        menu = QMenu(self.edit)
+        for label, action in (("상세 보기", self._details),
+                              ("위로", lambda: self._move(-1)), ("아래로", lambda: self._move(1)),
+                              ("예상 길이 설정", self._set_duration), ("다시 대기로", self._retry),
+                              ("목록에서 삭제", self._remove)):
+            menu.addAction(label, action)
+        self.edit.setMenu(menu)
+        tools.addWidget(self.edit)
+        queue.addLayout(tools)
+        self.table = self._table(COLS, 2)
+        self.table.hideColumn(1)
+        self.table.hideColumn(7)
+        self.table.cellDoubleClicked.connect(lambda *_: self._details())
+        self.table.setToolTip("강의를 두 번 클릭하면 URL과 작업 내역을 확인할 수 있습니다.")
+        self.table.itemSelectionChanged.connect(self._selection)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(8, QHeaderView.Stretch)
+        for c, width in enumerate((50, 160, 0, 98, 100, 100, 80, 60)):
+            if width:
+                self.table.setColumnWidth(c, width)
+        queue.addWidget(self.table, 1)
+        self.empty = QLabel("URL을 추가하거나 작업 기록에서 이전 목록을 열어 주세요.", objectName="muted")
+        self.empty.setAlignment(Qt.AlignCenter)
+        queue.addWidget(self.empty, 1)
+        self._selection()
+
+        self.library = self._table(["프로젝트", "강의 제목", "수집 방식", "크기", "저장 시각"], 1)
+        self.history = self._table(["목록", "프로젝트", "완료 / 전체", "생성 시각"], 1)
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(2000)
+        for table, caption, fn in ((self.library, "보관함", self._open_asset),
+                                   (self.history, "작업 기록", self._open_batch)):
+            page = QWidget()
+            self.pages.addWidget(page)
+            body = QVBoxLayout(page)
+            body.setContentsMargins(36, 22, 36, 28)
+            bar = QHBoxLayout()
+            bar.addWidget(QLabel(caption, objectName="title"))
+            bar.addStretch()
+            bar.addWidget(button("새로고침", self._refresh))
+            if table is self.library:
+                bar.addWidget(button("폴더 열기", lambda: self._open_asset(folder=True)))
+                bar.addWidget(button("영상 열기", fn, "primary"))
+            else:
+                self.open_button = button("목록 열기", fn, "primary")
+                bar.addWidget(self.open_button)
+            body.addLayout(bar)
+            table.setSelectionMode(QAbstractItemView.SingleSelection)
+            table.setColumnWidth(0, 165)
+            table.setColumnWidth(table.columnCount() - 1, 208)
+            table.cellDoubleClicked.connect(lambda row, col, action=fn: action())
+            body.addWidget(table, 2)
+            if table is self.history:
+                body.addWidget(QLabel("이번 실행 로그", objectName="current"))
+                body.addWidget(self.log_view, 1)
+        self._build_input()
+        self._build_settings()
+        self._restore()
+
+    @staticmethod
+    def _table(columns, stretch):
+        table = QTableWidget(0, len(columns))
+        table.setHorizontalHeaderLabels(columns)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setShowGrid(False)
+        table.setWordWrap(False)
+        table.verticalHeader().hide()
+        table.verticalHeader().setDefaultSectionSize(44)
+        table.horizontalHeader().setSectionResizeMode(stretch, QHeaderView.Stretch)
+        return table
+
+    def _selection(self):
+        self.edit.setEnabled(bool(self.table.selectedIndexes()))
+
+    def _details(self):
+        rows = self.table.selectionModel().selectedRows()
+        if not rows:
+            return
+        row = rows[0].row()
+        details = QMessageBox(self)
+        details.setWindowTitle("강의 상세")
+        details.setTextFormat(Qt.PlainText)
+        details.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        details.setText("\n".join(f"{COLS[c]}   {self.table.item(row, c).text()}"
+                                  for c in (2, 1, 3, 4, 5, 6, 7, 8)))
+        details.exec()
+
+    def _navigate(self, index):
+        self.pages.setCurrentIndex(index)
+        for i, tab in enumerate(self.tabs):
+            tab.setChecked(i == index)
+        self._refresh()
+
+    def _refresh(self):
+        index = self.pages.currentIndex()
+        if not index:
+            return
+        library = index == 1
+        table = self.library if library else self.history
+        rows = self.ctx.db.library() if library else self.ctx.db.batch_history()
+        table.setRowCount(len(rows))
+        for i, row in enumerate(rows):
+            if library:
+                values = [row["project"], row["title"] or Path(row["path"]).name,
+                          "녹화" if row["source_type"] == "obs_recording" else "다운로드",
+                          f"{row['size'] / 1048576:.1f} MB"]
+            else:
+                values = [f"#{row['id']}", row["project"], f"{row['completed']} / {row['total']}"]
+            values.append(row["created_at"].replace("T", " "))
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(row.get("path", value))
+                table.setItem(i, col, item)
+            table.item(i, 0).setData(Qt.UserRole, row.get("path", row["id"]))
+        if rows:
+            table.selectRow(0)
+
+    def _open_asset(self, checked=False, *, folder=False):
+        row = self.library.currentRow()
+        if row < 0:
+            return
+        path = Path(self.library.item(row, 0).data(Qt.UserRole))
+        if folder:
+            path = path.parent
+        if not path.exists() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            QMessageBox.warning(self, "파일 확인", f"열 수 없습니다.\n{path}")
+
+    def _open_batch(self):
+        row = self.history.currentRow()
+        if self._running() or row < 0:
+            return
+        self.batch_id = self.history.item(row, 0).data(Qt.UserRole)
+        self._restore()
+        self._reload()
+        self._navigate(0)
+
+    def _build_input(self):
+        self.input_dialog = QDialog(self)
+        self.input_dialog.setWindowTitle("URL 추가")
+        self.input_dialog.resize(640, 370)
+        form = QFormLayout(self.input_dialog)
+        self.project = QLineEdit("새 프로젝트")
+        self.course = QLineEdit()
+        self.course.setPlaceholderText("비우면 프로젝트 이름으로 저장")
+        form.addRow("프로젝트", self.project)
+        form.addRow("과정명", self.course)
         self.urls = QPlainTextEdit()
-        self.urls.setPlaceholderText("https://training.example.com/lecture/1\n"
-                                     "https://training.example.com/lecture/2 | 2강 비트매칭 | 20:30")
-        il.addWidget(self.urls)
-        ib = QHBoxLayout()
-        add = QPushButton("목록에 추가"); add.clicked.connect(self._add_urls)
-        load = QPushButton("텍스트 파일 불러오기…"); load.clicked.connect(self._load_file)
-        ib.addWidget(add); ib.addWidget(load); ib.addStretch()
-        il.addLayout(ib)
-        split.addWidget(inp)
+        self.urls.setPlaceholderText("https://example.com/1\nhttps://example.com/2 | 비트 매칭 | 20:30")
+        form.addRow(QLabel("한 줄에 하나씩 입력하세요. 제목과 예상 길이는 생략할 수 있습니다."))
+        form.addRow(self.urls)
+        bar = QHBoxLayout()
+        bar.addWidget(button("텍스트 파일 불러오기", self._load_file))
+        bar.addStretch()
+        bar.addWidget(button("취소", self.input_dialog.reject))
+        bar.addWidget(button("목록에 추가", self._add_urls, "primary"))
+        form.addRow(bar)
 
-        # 대기열
-        qbox = QGroupBox("수집 대기열"); ql = QVBoxLayout(qbox)
-        self.table = QTableWidget(0, len(COLS))
-        self.table.setHorizontalHeaderLabels(COLS)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        h = self.table.horizontalHeader()
-        h.setSectionResizeMode(1, QHeaderView.Stretch); h.setSectionResizeMode(8, QHeaderView.Stretch)
-        ql.addWidget(self.table)
-        eb = QHBoxLayout()
-        for text, fn in (("▲ 위로", lambda: self._move(-1)), ("▼ 아래로", lambda: self._move(1)),
-                         ("삭제", self._remove), ("다시 대기로", self._retry), ("예상 길이 설정", self._set_duration)):
-            b = QPushButton(text); b.clicked.connect(fn); eb.addWidget(b)
-        eb.addStretch()
-        ql.addLayout(eb)
-        split.addWidget(qbox)
+    def _show_input(self):
+        self.project.setReadOnly(self.batch_id is not None)
+        self.urls.setFocus()
+        self.input_dialog.exec()
 
-        # 로그
-        self.log_view = QPlainTextEdit(); self.log_view.setReadOnly(True)
-        split.addWidget(self.log_view)
-        split.setSizes([150, 420, 160])
-        root.addWidget(split, 1)
-
-        # 옵션 + 제어
-        opt = QGroupBox("수집 옵션"); of = QHBoxLayout(opt)
+    def _build_settings(self):
+        self.settings_dialog = QDialog(self)
+        self.settings_dialog.setWindowTitle("수집 설정")
+        form_layout = QFormLayout(self.settings_dialog)
+        form_layout.setSpacing(14)
         self.gap = QDoubleSpinBox(); self.gap.setRange(0, 600); self.gap.setValue(5); self.gap.setSuffix(" 초")
         self.pre = QDoubleSpinBox(); self.pre.setRange(0, 30); self.pre.setValue(2); self.pre.setSuffix(" 초")
         self.post = QDoubleSpinBox(); self.post.setRange(0, 60); self.post.setValue(3); self.post.setSuffix(" 초")
@@ -181,28 +378,47 @@ class BatchRecordingWindow(QMainWindow):
         self.method.addItem("녹화만", AcquireMethod.RECORD.value)
         form = [("수집 방식", self.method), ("항목 간 대기", self.gap), ("녹화→재생", self.pre), ("재생 종료→녹화 종료", self.post),
                 ("최대 시도", self.attempts), ("종료 감지", self.end)]
-        for label, w in form:
-            of.addWidget(QLabel(label)); of.addWidget(w)
-        of.addWidget(self.fullscreen)
-        root.addWidget(opt)
+        for label, widget in form:
+            form_layout.addRow(label, widget)
+        form_layout.addRow(self.fullscreen)
+        form_layout.addRow(button("OBS 연결 도우미…", self._obs_test))
+        form_layout.addRow(button("적용", self.settings_dialog.accept, "primary"))
 
-        ctrl = QHBoxLayout()
-        self.btn_start = QPushButton("▶ 연속 수집 시작"); self.btn_start.clicked.connect(self._start)
-        self.btn_pause = QPushButton("⏸ 일시정지 (현재 항목 후)"); self.btn_pause.clicked.connect(self._pause)
-        self.btn_resume = QPushButton("⏯ 재개"); self.btn_resume.clicked.connect(self._resume)
-        self.btn_skip = QPushButton("⏭ 현재 항목 건너뛰기"); self.btn_skip.clicked.connect(self._skip)
-        self.btn_stop = QPushButton("⏹ 중지 (남은 항목 보존)"); self.btn_stop.clicked.connect(self._stop)
-        self.overall = QProgressBar()
-        self.state_label = QLabel()
-        for w in (self.btn_start, self.btn_pause, self.btn_resume, self.btn_skip, self.btn_stop):
-            ctrl.addWidget(w)
-        ctrl.addWidget(self.overall, 1); ctrl.addWidget(self.state_label)
-        root.addLayout(ctrl)
-        self.setCentralWidget(central)
+    def _restore(self):
+        if self.batch_id is None:
+            return
+        db = self.ctx.db
+        self.project.setText(db.get_project(db.get_batch(self.batch_id)["project_id"]).name)
+        jobs = self._jobs()
+        self.course.setText(db.get_lecture(jobs[-1].lecture_id).course if jobs else "")
+        self._apply_options(db.batch_options(self.batch_id))
+
+    def _apply_options(self, opts):
+        self.gap.setValue(opts.gap_seconds)
+        self.pre.setValue(opts.pre_roll_seconds)
+        self.post.setValue(opts.post_roll_seconds)
+        self.attempts.setValue(opts.max_attempts)
+        self.end.setCurrentIndex(self.end.findData(opts.end_detection.value))
+        self.method.setCurrentIndex(self.method.findData(opts.method.value))
+        self.fullscreen.setChecked(opts.fullscreen)
+
+    def _settings(self):
+        previous = self._options()
+        if not self.settings_dialog.exec():
+            self._apply_options(previous)
+            return
+        if self.batch_id:
+            opts = self._options()
+            self.ctx.db.save_batch_options(self.batch_id, opts)
+            for job in self._jobs():
+                if job.status in RUNNABLE_STATUSES:
+                    self.ctx.db.set_job_adapter(job.id, opts.method.value)
+        self._reload()
 
     # ---- data -------------------------------------------------------
     def _options(self) -> BatchOptions:
-        return BatchOptions(gap_seconds=self.gap.value(), pre_roll_seconds=self.pre.value(),
+        opts = self.ctx.db.batch_options(self.batch_id) if self.batch_id else BatchOptions()
+        return replace(opts, gap_seconds=self.gap.value(), pre_roll_seconds=self.pre.value(),
                             post_roll_seconds=self.post.value(), max_attempts=self.attempts.value(),
                             end_detection=EndDetection(self.end.currentData()),
                             method=AcquireMethod(self.method.currentData()),
@@ -220,11 +436,13 @@ class BatchRecordingWindow(QMainWindow):
 
     def _reload(self):
         jobs = self._jobs()
+        self.empty.setVisible(not jobs)
+        self.table.setVisible(bool(jobs))
         self.table.setRowCount(len(jobs))
         for row, job in enumerate(jobs):
             lec = self.ctx.db.get_lecture(job.lecture_id)
             dur = f"{lec.expected_duration // 60}:{lec.expected_duration % 60:02d}" if lec.expected_duration else ""
-            values = [str(row + 1), lec.url, lec.title, dur]
+            values = [f"{row + 1:02}", lec.url, lec.title, dur or "—"]
             for c, v in enumerate(values):
                 item = QTableWidgetItem(v)
                 if c == 0:
@@ -235,12 +453,28 @@ class BatchRecordingWindow(QMainWindow):
 
     def _fill_status(self, row: int, job: Job):
         lec = self.ctx.db.get_lecture(job.lecture_id)
-        self.table.setItem(row, 2, QTableWidgetItem(lec.title))
+        self.table.setItem(row, 2, QTableWidgetItem(lec.title or domain_of(lec.url)))
         self.table.setItem(row, 4, QTableWidgetItem(METHOD_KO.get(job.adapter, job.adapter)))
-        self.table.setItem(row, 5, QTableWidgetItem(STATUS_KO[job.status]))
+        status = STATUS_KO[job.status]
+        if job.status == JobStatus.RUNNING and job.message in ("녹화 중", "다운로드 중"):
+            status = job.message
+        self.table.setItem(row, 5, QTableWidgetItem("●  " + status))
         self.table.setItem(row, 6, QTableWidgetItem(f"{job.progress * 100:.0f}%"))
         self.table.setItem(row, 7, QTableWidgetItem(str(job.attempts)))
         self.table.setItem(row, 8, QTableWidgetItem(job.message or job.error or ""))
+
+        color = {JobStatus.RUNNING: "#c4472d", JobStatus.COMPLETED: "#247450",
+                 JobStatus.FAILED: "#bd3030"}.get(job.status, "#695e72")
+        self.table.item(row, 5).setForeground(QColor(color))
+        for col in range(len(COLS)):
+            cell = self.table.item(row, col)
+            cell.setToolTip(cell.text())
+            cell.setBackground(QColor("#ffdfc8" if job.status == JobStatus.RUNNING else "#fff9f1"))
+            if col in (0, 3, 4, 5, 6):
+                cell.setTextAlignment(Qt.AlignCenter)
+            font = cell.font()
+            font.setBold(job.status == JobStatus.RUNNING or col == 2)
+            cell.setFont(font)
 
     def _row_of(self, job_id: int) -> int | None:
         for r in range(self.table.rowCount()):
@@ -255,16 +489,53 @@ class BatchRecordingWindow(QMainWindow):
 
     def _update_overall(self):
         jobs = self._jobs()
-        done = sum(j.status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.SKIPPED) for j in jobs)
-        self.overall.setMaximum(max(1, len(jobs))); self.overall.setValue(done)
-        self.overall.setFormat(f"{done}/{len(jobs)} 처리")
+        done = sum(j.status in TERMINAL_STATUSES for j in jobs)
+        completed = sum(j.status == JobStatus.COMPLETED for j in jobs)
+        active = next((j for j in jobs if j.status == JobStatus.RUNNING), None)
+        pending = next((j for j in jobs if j.status in RUNNABLE_STATUSES), None)
+        self.btn_start.setEnabled(bool(pending) and self.state == "stopped")
+        self.btn_skip.setEnabled(bool(active) and self.state == "running")
+        self.overall.setMaximum(max(1, len(jobs)))
+        self.overall.setValue(done)
+        self.summary.setText(f"전체 {len(jobs)}강   ·   처리 {done}   ·   완료 {completed}   ·   "
+                             f"{METHOD_KO[self.method.currentData()]}")
+        self._shorten(self.heading, self.project.text().strip() or "Default")
+        current = active or pending
+        if current:
+            lec = self.ctx.db.get_lecture(current.lecture_id)
+            self._shorten(self.current, f"{current.position + 1:02}   {lec.title or domain_of(lec.url)}")
+        else:
+            self.current.setText("목록 처리 종료" if jobs else "첫 강의 URL을 추가해 주세요")
+        state = {"running": "수집 중", "paused": "일시정지", "pausing": "일시정지 대기",
+                 "stopped": "시작 대기" if pending else "대기"}.get(self.state, self.state)
+        if active:
+            state += f"   ·   {active.message or '진행 중'}   {active.progress:.0%}"
+        elif self.state == "paused" and pending and pending.message:
+            state += "   ·   " + pending.message
+        elif jobs and not pending and self.state == "stopped":
+            state = "모두 완료" if completed == len(jobs) else "미완료 항목을 선택해 다시 대기시킬 수 있습니다"
+        self._shorten(self.state_label, state)
+
+    @staticmethod
+    def _shorten(label, text):
+        label.setToolTip(text)
+        label.setText(label.fontMetrics().elidedText(text, Qt.ElideRight, 390))
 
     # ---- actions ----------------------------------------------------
     def _new_batch(self):
         if self._running():
             return
+        previous = self.batch_id, self.project.text(), self.course.text()
         self.batch_id = None
+        self.project.setText("새 프로젝트")
+        self.course.clear()
         self._reload()
+        self._show_input()
+        if self.batch_id is None:
+            self.batch_id, project, course = previous
+            self.project.setText(project)
+            self.course.setText(course)
+            self._reload()
 
     def _add_urls(self, text: str | None = None):
         text = text if isinstance(text, str) else self.urls.toPlainText()
@@ -273,6 +544,7 @@ class BatchRecordingWindow(QMainWindow):
         if res.items:
             self.ctx.db.add_batch_items(self._ensure_batch(), res.items, course=self.course.text().strip())
             self.urls.clear()
+            self.input_dialog.accept()
         notes = res.errors + [f"중복 제외: {d}" for d in res.duplicates]
         unconfirmed = sorted({domain_of(i.url) for i in res.items if not self._any_allowed(i.url)})
         if unconfirmed:
@@ -286,8 +558,10 @@ class BatchRecordingWindow(QMainWindow):
     def _load_file(self):
         path, _ = QFileDialog.getOpenFileName(self, "URL 목록", "", "Text (*.txt *.csv *.tsv);;All (*)")
         if path:
-            with open(path, encoding="utf-8-sig") as f:
-                self._add_urls(f.read())
+            try:
+                self.urls.appendPlainText(Path(path).read_text(encoding="utf-8-sig"))
+            except (OSError, UnicodeError) as error:
+                QMessageBox.warning(self, "파일 확인", str(error))
 
     def _move(self, delta: int):
         ids = self._selected_job_ids()
@@ -334,13 +608,7 @@ class BatchRecordingWindow(QMainWindow):
         PolicyDialog(self.ctx, domains, self).exec()
 
     def _obs_test(self):
-        rec = self.ctx.make_recorder()
-        try:
-            QMessageBox.information(self, "OBS", rec.connect())
-        except ObsUnavailableError as e:
-            QMessageBox.warning(self, "OBS", str(e))
-        finally:
-            rec.disconnect()
+        ObsSetupDialog(self.ctx, self).exec()
 
     # ---- run control ------------------------------------------------
     def _running(self) -> bool:
@@ -350,7 +618,7 @@ class BatchRecordingWindow(QMainWindow):
         if self._running() or not self._jobs():
             return
         jobs = self._jobs()
-        blocked = [j for j in jobs if j.status in (JobStatus.PENDING, JobStatus.INTERRUPTED)
+        blocked = [j for j in jobs if j.status in RUNNABLE_STATUSES
                    and not self._any_allowed(self.ctx.db.get_lecture(j.lecture_id).url)]
         if blocked and QMessageBox.question(
                 self, "허용 미확인", f"{len(blocked)}개 항목은 다운로드·녹화 허용이 확인되지 않았습니다.\n"
@@ -360,7 +628,7 @@ class BatchRecordingWindow(QMainWindow):
         opts = self._options()
         self.ctx.db.save_batch_options(self.batch_id, opts)
         for j in jobs:
-            if j.status in (JobStatus.PENDING, JobStatus.INTERRUPTED):
+            if j.status in RUNNABLE_STATUSES:
                 self.ctx.db.set_job_adapter(j.id, opts.method.value)
         self._reload()
         b = self.bridge
@@ -369,6 +637,7 @@ class BatchRecordingWindow(QMainWindow):
         self.runner = BatchRecordingRunner(self.ctx.db, self.ctx.settings, self.batch_id,
                                            self.ctx.make_recorder, self.ctx.make_browser, cb)
         self.thread = threading.Thread(target=self.runner.run, name="batch-recording", daemon=True)
+        self._on_state("running")
         self.thread.start()
 
     def _pause(self):
@@ -378,13 +647,14 @@ class BatchRecordingWindow(QMainWindow):
     def _resume(self):
         if self.runner and self._running():
             self.runner.resume()
+            self._on_state("running")
 
     def _skip(self):
         if self.runner:
             self.runner.skip_current()
 
     def _stop(self):
-        if self.runner and QMessageBox.question(self, "중지", "현재 녹화를 취소하고 중지할까요? 남은 항목은 보존됩니다.") \
+        if self.runner and QMessageBox.question(self, "중지", "현재 작업을 취소하고 중지할까요? 남은 항목은 보존됩니다.") \
                 == QMessageBox.Yes:
             self.runner.cancel()
 
@@ -393,8 +663,12 @@ class BatchRecordingWindow(QMainWindow):
         row = self._row_of(job.id)
         if row is None:
             self._reload(); return
+        if job.status == JobStatus.RUNNING and self.table.item(row, 6).text() == "0%":
+            self.table.scrollToItem(self.table.item(row, 2))
         self._fill_status(row, job)
         self._update_overall()
+        if job.status in TERMINAL_STATUSES:
+            self._refresh()
 
     def _append_log(self, msg: str):
         self.log_view.appendPlainText(msg)
@@ -405,19 +679,27 @@ class BatchRecordingWindow(QMainWindow):
 
     def _on_state(self, state: str):
         running = state in ("running", "paused", "pausing")
-        self.btn_start.setEnabled(not running)
+        self.state = state
+        for widget in (self.new_button, self.settings_button, self.open_button):
+            widget.setEnabled(not running)
+        self.btn_start.setVisible(not running)
+        self.btn_skip.setVisible(running)
+        self.btn_stop.setVisible(running)
+        self.btn_pause.setVisible(state == "running")
+        self.btn_resume.setVisible(state in ("paused", "pausing"))
         self.btn_pause.setEnabled(state == "running")
         self.btn_resume.setEnabled(state in ("paused", "pausing"))
         self.btn_skip.setEnabled(state == "running")
         self.btn_stop.setEnabled(running)
-        self.state_label.setText({"running": "실행 중", "paused": "일시정지", "pausing": "일시정지 대기",
-                                  "stopped": "정지"}.get(state, state))
         if state == "stopped":
             self._reload()
+            self._refresh()
+        else:
+            self._update_overall()
 
     def closeEvent(self, event):
         if self._running():
-            if QMessageBox.question(self, "종료", "녹화가 진행 중입니다. 중지하고 종료할까요?") != QMessageBox.Yes:
+            if QMessageBox.question(self, "종료", "수집이 진행 중입니다. 중지하고 종료할까요?") != QMessageBox.Yes:
                 event.ignore(); return
             self.runner.cancel()
             self.thread.join(15)

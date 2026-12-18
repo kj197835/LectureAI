@@ -16,7 +16,6 @@ import sys
 import threading
 from pathlib import Path
 
-from lecture_manager.acquisition.obs_capture import ObsUnavailableError
 from lecture_manager.app_context import AppContext
 from lecture_manager.domain.models import AcquireMethod, BatchOptions, EndDetection
 from lecture_manager.queue.batch_recording import BatchCallbacks, BatchRecordingRunner
@@ -101,16 +100,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "obs-test":
-        rec = ctx.make_recorder()
-        try:
-            print(rec.connect())
-            print("녹화 중" if rec.is_recording() else "대기 중")
-            return 0
-        except ObsUnavailableError as e:
-            print(f"실패: {e}")
-            return 1
-        finally:
-            rec.disconnect()
+        from lecture_manager.acquisition.obs_setup import describe, diagnose, install_command, DOWNLOAD_URL
+
+        d = diagnose(ctx.settings.obs_host, ctx.make_recorder, ctx.settings.obs_path)
+        print(describe(d))
+        if not d.installed and d.local:
+            print(f"\n다운로드: {DOWNLOAD_URL}" + (f"\n설치 명령: {install_command()}" if install_command() else ""))
+        return 0 if d.connected else 1
 
     if args.cmd == "resume":
         batch_id = ctx.db.latest_batch_id()
