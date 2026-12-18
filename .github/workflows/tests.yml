@@ -1,8 +1,8 @@
 name: tests
 
+# 푸시는 코드 공유·백업용이라 자동 실행하지 않는다. 필요하면 GitHub Actions 탭에서 'Run workflow' 로 직접 실행.
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 
 jobs:
   test:
