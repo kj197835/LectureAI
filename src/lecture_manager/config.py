@@ -24,6 +24,7 @@ class AppSettings:
     obs_auto_detect: bool = True
     obs_path: str | None = None  # 기본 위치가 아닌 곳에 설치한 OBS 실행 파일
     chrome_profile_dir: Path | None = None  # None이면 <root>/settings/chrome_profile
+    media_dir: Path | None = None  # 영상 저장 폴더. None이면 <root>/projects (앱 데이터·DB 위치와는 별개)
     # Playwright 브라우저 채널: "chrome"(설치된 Chrome), "msedge", 또는 null(Playwright 내장 Chromium)
     browser_channel: str | None = "chrome"
     login_url_patterns: list[str] = field(
@@ -35,6 +36,10 @@ class AppSettings:
 
     @property
     def projects_dir(self) -> Path:
+        return Path(self.media_dir) if self.media_dir else self.default_projects_dir
+
+    @property
+    def default_projects_dir(self) -> Path:
         return Path(self.root_path) / "projects"
 
     @property
@@ -59,7 +64,7 @@ class AppSettings:
             data = json.loads(path.read_text(encoding="utf-8"))
             for key, value in data.items():
                 if hasattr(settings, key):
-                    if key in ("root_path", "chrome_profile_dir") and value:
+                    if key in ("root_path", "chrome_profile_dir", "media_dir") and value:
                         value = Path(value)
                     setattr(settings, key, value)
         return settings
@@ -67,7 +72,7 @@ class AppSettings:
     def save(self) -> Path:
         self.settings_dir.mkdir(parents=True, exist_ok=True)
         data = asdict(self)
-        for key in ("root_path", "chrome_profile_dir"):
+        for key in ("root_path", "chrome_profile_dir", "media_dir"):
             if data[key] is not None:
                 data[key] = str(data[key])
         path = self.settings_dir / "settings.json"

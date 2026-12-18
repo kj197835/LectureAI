@@ -39,6 +39,7 @@ class Project:
     name: str
     root_path: str
     created_at: str
+    media_folder: str | None = None  # 이 프로젝트만 따로 저장할 폴더 (None 이면 <저장 폴더>/<프로젝트 이름>)
 
 
 @dataclass

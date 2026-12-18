@@ -26,7 +26,7 @@ def test_collect_and_reopen(tmp_path, monkeypatch):
     w = ui.BatchRecordingWindow(ctx)
     try:
         w.show()
-        w.project.setText("테스트")
+        w.project_name = "테스트"
         w.urls.setPlainText(YT)
         QTimer.singleShot(0, w._add_urls)
         w.add_button.click()

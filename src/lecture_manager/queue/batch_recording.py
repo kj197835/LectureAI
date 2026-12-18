@@ -42,7 +42,9 @@ from lecture_manager.domain.models import AcquireMethod, BatchOptions, EndDetect
 from lecture_manager.platform_utils import keep_awake
 from lecture_manager.media.probe import MediaInfo, MediaValidationError, probe_media, sha256_file
 from lecture_manager.storage.db import Database
-from lecture_manager.storage.paths import ensure_lecture_dirs, free_space_mb, lecture_dir, move_into_place, safe_filename
+from lecture_manager.storage.paths import (
+    ensure_lecture_dirs, free_space_mb, lecture_dir, move_into_place, project_dir, safe_filename,
+)
 
 log = logging.getLogger(__name__)
 
@@ -407,7 +409,8 @@ class BatchRecordingRunner:
         else:
             need_media = (lecture.expected_duration or 3600) / 60 * self.settings.estimated_mb_per_minute
         need = need_media + self.settings.min_free_space_mb
-        free = free_space_mb(self.settings.projects_dir)
+        project = self.db.get_project(lecture.project_id)  # 프로젝트별 폴더가 다른 드라이브일 수 있음
+        free = free_space_mb(project_dir(self.settings.projects_dir, project.name, project.media_folder))
         if free < need:
             raise _NeedsUser(f"저장 공간 부족: 여유 {free:,.0f} MB, 필요 약 {need:,.0f} MB. 공간 확보 후 '재개'를 누르세요.")
 
@@ -490,8 +493,12 @@ class BatchRecordingRunner:
 
     def _finalize(self, job: Job, lecture: Lecture, raw: Path, source_type: str, extra: dict) -> Path:
         project = self.db.get_project(lecture.project_id)
-        base = lecture_dir(self.settings.projects_dir, lecture.course or project.name, lecture.id,
-                           lecture.title or f"lecture_{lecture.id}")
+        title = lecture.title or f"lecture_{lecture.id}"
+        if project.media_folder or not lecture.course:
+            base = project_dir(self.settings.projects_dir, project.name, project.media_folder) / \
+                f"{lecture.id}_{safe_filename(title, 60)}"
+        else:  # 이전 버전에서 과정명을 넣어 추가한 강의
+            base = lecture_dir(self.settings.projects_dir, lecture.course, lecture.id, title)
         dirs = ensure_lecture_dirs(base)
         final = move_into_place(raw, dirs["source"] / f"original_video{raw.suffix.lower() or '.mkv'}")
         info = self.probe(final)

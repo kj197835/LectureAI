@@ -5,6 +5,7 @@ recording_policies 테이블은 이전 버전 DB 호환을 위해 남겨 두지�
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from datetime import datetime
@@ -109,6 +110,9 @@ class Database:
             cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(recording_policies)")}
             if "download_allowed" not in cols:  # v0.1 DB 마이그레이션
                 self._conn.execute("ALTER TABLE recording_policies ADD COLUMN download_allowed INTEGER")
+            cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(projects)")}
+            if "media_folder" not in cols:  # v0.3: 프로젝트별 저장 폴더
+                self._conn.execute("ALTER TABLE projects ADD COLUMN media_folder TEXT")
             self._conn.commit()
 
     def close(self) -> None:
@@ -135,6 +139,29 @@ class Database:
             self._exec("INSERT INTO projects(name, root_path, created_at) VALUES (?,?,?)", (name, root_path, now()))
             row = self._one("SELECT * FROM projects WHERE name = ?", (name,))
         return Project(**dict(row))
+
+    def rename_project(self, project_id: int, new_name: str) -> None:
+        """같은 이름의 프로젝트가 있으면 ValueError."""
+        other = self._one("SELECT id FROM projects WHERE name = ? AND id != ?", (new_name, project_id))
+        if other is not None:
+            raise ValueError(f"'{new_name}' 프로젝트가 이미 있습니다. 다른 이름을 입력하세요.")
+        self._exec("UPDATE projects SET name = ? WHERE id = ?", (new_name, project_id))
+
+    def set_project_folder(self, project_id: int, folder: str | None) -> None:
+        self._exec("UPDATE projects SET media_folder = ? WHERE id = ?", (folder, project_id))
+
+    def move_asset_paths(self, old_dir: str, new_dir: str) -> int:
+        """폴더 이름을 바꾼 뒤, 그 아래 파일들의 경로 기록을 새 폴더로 고친다."""
+        old_prefix = old_dir.rstrip("\\/") + os.sep
+        new_prefix = new_dir.rstrip("\\/") + os.sep
+        rows = self._all("SELECT id, path FROM media_assets")
+        moved = 0
+        for r in rows:
+            if r["path"].startswith(old_prefix):
+                self._exec("UPDATE media_assets SET path = ? WHERE id = ?",
+                           (new_prefix + r["path"][len(old_prefix):], r["id"]))
+                moved += 1
+        return moved
 
     def get_project(self, project_id: int) -> Project:
         return Project(**dict(self._one("SELECT * FROM projects WHERE id = ?", (project_id,))))

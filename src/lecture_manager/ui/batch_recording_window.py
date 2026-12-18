@@ -15,7 +15,7 @@ from PySide6.QtCore import QObject, QSize, Qt, Signal, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog,QDoubleSpinBox, QFileDialog,
-    QFormLayout, QMenu, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
+    QFormLayout, QGroupBox, QMenu, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
     QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QStackedWidget, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
@@ -26,6 +26,7 @@ from lecture_manager.domain.models import RUNNABLE_STATUSES, TERMINAL_STATUSES, 
 from lecture_manager.queue.batch_recording import BatchCallbacks, BatchRecordingRunner
 from lecture_manager.queue.url_list import parse_duration, parse_url_list
 from lecture_manager.storage.db import domain_of
+from lecture_manager.storage.paths import project_dir
 
 from lecture_manager.ui.obs_setup_dialog import ObsSetupDialog
 from lecture_manager.ui.sunset import STYLE, SunsetBanner, application_icon, button
@@ -49,6 +50,162 @@ class _Bridge(QObject):
     state = Signal(str)
 
 
+class ClickableLabel(QLabel):
+    def __init__(self, on_click, **kw):
+        super().__init__(**kw)
+        self._on_click = on_click
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._on_click()
+        super().mouseReleaseEvent(event)
+
+
+class StorageDialog(QDialog):
+    """저장 폴더 설정.
+
+    - 기본 저장 폴더: 모든 프로젝트의 기본 위치 (<기본 저장 폴더>/<프로젝트 이름>/<강의>)
+    - 이 프로젝트 폴더: 프로젝트마다 다른 위치를 지정할 수 있다 (<지정 폴더>/<강의>)
+    폴더 선택 창에서 새 폴더를 만들 수 있다. 바꾼 위치는 이후 수집하는 영상부터 적용된다.
+    """
+
+    BOX = "QLabel{background:#fff1e4;border:1px solid #f0cdb8;border-radius:8px;padding:10px;}"
+
+    def __init__(self, win: "BatchRecordingWindow"):
+        super().__init__(win)
+        self.win, self.settings = win, win.ctx.settings
+        self.setWindowTitle("저장 폴더")
+        self.setMinimumWidth(680)
+        lay = QVBoxLayout(self)
+        lay.setSpacing(12)
+
+        proj = QGroupBox()
+        self.proj_box = proj
+        p = QVBoxLayout(proj)
+        self.proj_path = self._path_label()
+        self.proj_note = QLabel(objectName="muted", wordWrap=True)
+        p.addWidget(self.proj_path)
+        p.addWidget(self.proj_note)
+        row = QHBoxLayout()
+        self.b_open_project = button("폴더 열기", self._open_project, "primary")
+        self.b_change_project = button("다른 위치 지정…", self._change_project)
+        self.b_reset_project = button("기본 저장 폴더 사용", self._reset_project)
+        for b in (self.b_open_project, self.b_change_project, self.b_reset_project):
+            row.addWidget(b)
+        row.addStretch()
+        p.addLayout(row)
+        lay.addWidget(proj)
+
+        base = QGroupBox("기본 저장 폴더 (모든 프로젝트)")
+        b = QVBoxLayout(base)
+        self.path = self._path_label()
+        self.note = QLabel(objectName="muted", wordWrap=True)
+        b.addWidget(self.path)
+        b.addWidget(self.note)
+        row = QHBoxLayout()
+        self.b_open = button("폴더 열기", self._open)
+        self.b_change = button("다른 폴더 선택…", self._change)
+        self.b_default = button("처음 위치로", self._default)
+        for btn in (self.b_open, self.b_change, self.b_default):
+            row.addWidget(btn)
+        row.addStretch()
+        b.addLayout(row)
+        lay.addWidget(base)
+
+        lay.addWidget(QLabel("폴더 선택 창에서 '새 폴더'로 폴더를 만들 수 있습니다. "
+                             "바꾼 위치는 이후 수집하는 영상부터 적용되며, 이미 받은 영상은 옮기지 않습니다.",
+                             objectName="muted", wordWrap=True))
+        bottom = QHBoxLayout(); bottom.addStretch(); bottom.addWidget(button("닫기", self.accept))
+        lay.addLayout(bottom)
+        self._show()
+
+    def _path_label(self) -> QLabel:
+        label = QLabel(objectName="current")
+        label.setWordWrap(True)
+        label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        label.setStyleSheet(self.BOX)
+        return label
+
+    def _show(self):
+        s, w = self.settings, self.win
+        running = w._running()
+        custom = w._project_custom_folder()
+        folder = w._project_folder()
+        self.proj_box.setTitle(f"이 프로젝트 폴더  ·  {w.project_name}")
+        self.proj_path.setText(str(folder))
+        self.proj_note.setText(
+            ("직접 지정한 위치입니다. 강의 폴더가 이 폴더 바로 아래에 만들어집니다." if custom else
+             "기본 저장 폴더 아래에 프로젝트 이름으로 만들어집니다.")
+            + ("" if folder.exists() else "  (아직 없는 폴더 – '폴더 열기'를 누르면 만듭니다)"))
+        self.b_reset_project.setVisible(bool(custom))
+        self.path.setText(str(s.projects_dir))
+        self.note.setText(("처음 위치를 사용 중입니다." if not s.media_dir else f"처음 위치: {s.default_projects_dir}")
+                          + ("" if s.projects_dir.exists() else "  (아직 없는 폴더)"))
+        self.b_default.setVisible(bool(s.media_dir))
+        for btn in (self.b_change, self.b_default, self.b_change_project, self.b_reset_project):
+            btn.setEnabled(not running)
+            btn.setToolTip("수집 중에는 바꿀 수 없습니다" if running else "")
+
+    def _open_dir(self, path: Path):
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            QMessageBox.warning(self, "저장 폴더", f"폴더를 만들 수 없습니다: {e.strerror or e}\n{path}")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        self._show()
+
+    def _pick(self, title: str, start: Path) -> Path | None:
+        while not start.exists() and start.parent != start:
+            start = start.parent
+        path = QFileDialog.getExistingDirectory(self, title, str(start))
+        if not path:
+            return None
+        target = Path(path)
+        try:  # 쓰기 가능한지 확인
+            probe = target / ".lecture_manager_write_test"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+        except OSError as e:
+            QMessageBox.warning(self, "저장 폴더", f"이 폴더에는 저장할 수 없습니다: {e.strerror or e}")
+            return None
+        return target
+
+    # ---- 이 프로젝트 -------------------------------------------------------
+    def _open_project(self):
+        self._open_dir(self.win._project_folder())
+
+    def _change_project(self):
+        target = self._pick(f"'{self.win.project_name}' 영상을 저장할 폴더 선택 (새 폴더를 만들 수 있습니다)",
+                            self.win._project_folder())
+        if target:
+            self.win._set_project_folder(target)
+            self._show()
+
+    def _reset_project(self):
+        self.win._set_project_folder(None)
+        self._show()
+
+    # ---- 기본 저장 폴더 -----------------------------------------------------
+    def _open(self):
+        self._open_dir(self.settings.projects_dir)
+
+    def _change(self):
+        target = self._pick("모든 프로젝트의 기본 저장 폴더 선택 (새 폴더를 만들 수 있습니다)", self.settings.projects_dir)
+        if not target:
+            return
+        self.settings.media_dir = None if target == self.settings.default_projects_dir else target
+        self.settings.save()
+        self.win._append_log(f"기본 저장 폴더 변경: {target}")
+        self._show()
+
+    def _default(self):
+        self.settings.media_dir = None
+        self.settings.save()
+        self.win._append_log(f"기본 저장 폴더를 처음 위치로: {self.settings.projects_dir}")
+        self._show()
+
+
 class BatchRecordingWindow(QMainWindow):
     def __init__(self, ctx: AppContext):
         super().__init__()
@@ -65,6 +222,8 @@ class BatchRecordingWindow(QMainWindow):
         self.setWindowIcon(application_icon())
         self.resize(1200, 780)
         self.state = "stopped"
+        self.project_name = "새 프로젝트"  # 목록이 없을 때 첫 URL 추가 시 이 이름으로 프로젝트 생성
+        self.pending_project_folder: Path | None = None  # 목록이 생기기 전에 지정한 프로젝트 폴더
         self._build()
         self._on_state("stopped")
 
@@ -105,8 +264,9 @@ class BatchRecordingWindow(QMainWindow):
         layout.addWidget(banner)
         hero = QVBoxLayout(banner)
         hero.setContentsMargins(36, 18, 0, 18)
-        hero.addWidget(QLabel("프로젝트", objectName="muted"))
-        self.heading = QLabel(objectName="title")
+        hero.addWidget(QLabel("프로젝트  ✎", objectName="muted"))
+        self.heading = ClickableLabel(self._rename_project, objectName="title")
+        self.heading.setCursor(Qt.PointingHandCursor)
         self.current = QLabel(objectName="current")
         for label in (self.heading, self.current):
             label.setTextFormat(Qt.PlainText)
@@ -142,6 +302,9 @@ class BatchRecordingWindow(QMainWindow):
         tools = QHBoxLayout()
         self.add_button = button("＋ URL 추가", self._show_input, "outline")
         tools.addWidget(self.add_button)
+        self.folder_button = button("📁 저장 폴더", self._storage)
+        self.folder_button.setToolTip("영상이 저장되는 폴더를 열거나 바꿉니다")
+        tools.addWidget(self.folder_button)
         tools.addStretch()
         tools.addWidget(button("Chrome 로그인", self._chrome_login))
         self.delete_button = button("삭제", self._remove)
@@ -294,8 +457,6 @@ class BatchRecordingWindow(QMainWindow):
         self.input_dialog.setWindowTitle("URL 추가")
         self.input_dialog.resize(640, 370)
         form = QFormLayout(self.input_dialog)
-        self.project = QLineEdit("새 프로젝트")
-        form.addRow("프로젝트", self.project)
         self.urls = QPlainTextEdit()
         self.urls.setPlaceholderText("https://example.com/1\nhttps://example.com/2 | 비트 매칭 | 20:30")
         form.addRow(QLabel("한 줄에 하나씩 입력하세요. 제목과 예상 길이는 생략할 수 있습니다."))
@@ -308,7 +469,6 @@ class BatchRecordingWindow(QMainWindow):
         form.addRow(bar)
 
     def _show_input(self):
-        self.project.setReadOnly(self.batch_id is not None)
         self.urls.setFocus()
         self.input_dialog.exec()
 
@@ -342,7 +502,7 @@ class BatchRecordingWindow(QMainWindow):
         if self.batch_id is None:
             return
         db = self.ctx.db
-        self.project.setText(db.get_project(db.get_batch(self.batch_id)["project_id"]).name)
+        self.project_name = db.get_project(db.get_batch(self.batch_id)["project_id"]).name
         self._apply_options(db.batch_options(self.batch_id))
 
     def _apply_options(self, opts):
@@ -378,8 +538,11 @@ class BatchRecordingWindow(QMainWindow):
 
     def _ensure_batch(self) -> int:
         if self.batch_id is None:
-            project = self.ctx.db.ensure_project(self.project.text().strip() or "Default",
+            project = self.ctx.db.ensure_project(self.project_name.strip() or "Default",
                                                  str(self.ctx.settings.root_path))
+            if self.pending_project_folder:
+                self.ctx.db.set_project_folder(project.id, str(self.pending_project_folder))
+                self.pending_project_folder = None
             self.batch_id = self.ctx.db.create_batch(project.id, "연속 수집", self._options())
         return self.batch_id
 
@@ -455,7 +618,7 @@ class BatchRecordingWindow(QMainWindow):
         self.overall.setValue(done)
         self.summary.setText(f"전체 {len(jobs)}강   ·   처리 {done}   ·   완료 {completed}   ·   "
                              f"{METHOD_KO[self.method.currentData()]}")
-        self._shorten(self.heading, self.project.text().strip() or "Default")
+        self._shorten(self.heading, self.project_name.strip() or "Default")
         current = active or pending
         if current:
             lec = self.ctx.db.get_lecture(current.lecture_id)
@@ -474,7 +637,7 @@ class BatchRecordingWindow(QMainWindow):
 
     @staticmethod
     def _shorten(label, text):
-        label.setToolTip(text)
+        label.setToolTip(text + ("\n클릭해서 프로젝트 이름 변경" if isinstance(label, ClickableLabel) else ""))
         label.setText(label.fontMetrics().elidedText(text, Qt.ElideRight, 390))
 
     # ---- actions ----------------------------------------------------
@@ -590,6 +753,64 @@ class BatchRecordingWindow(QMainWindow):
         for jid in ids:
             self.ctx.db.update_lecture_duration(self.ctx.db.get_job(jid).lecture_id, sec)
         self._reload()
+
+    def _project_custom_folder(self) -> str | None:
+        if self.batch_id is None:
+            return str(self.pending_project_folder) if self.pending_project_folder else None
+        return self.ctx.db.get_project(self.ctx.db.get_batch(self.batch_id)["project_id"]).media_folder
+
+    def _project_folder(self, name: str | None = None) -> Path:
+        return project_dir(self.ctx.settings.projects_dir, name or self.project_name, self._project_custom_folder())
+
+    def _set_project_folder(self, folder: Path | None):
+        if self.batch_id is None:
+            self.pending_project_folder = folder
+        else:
+            project_id = self.ctx.db.get_batch(self.batch_id)["project_id"]
+            self.ctx.db.set_project_folder(project_id, str(folder) if folder else None)
+        self._append_log(f"'{self.project_name}' 저장 위치: {self._project_folder()}")
+
+    def _rename_project(self):
+        if self._running():
+            QMessageBox.information(self, "프로젝트 이름", "수집 중에는 이름을 바꿀 수 없습니다. 중지한 뒤 다시 시도하세요.")
+            return
+        old = self.project_name
+        new, ok = QInputDialog.getText(self, "프로젝트 이름", "새 프로젝트 이름", QLineEdit.Normal, old)
+        new = new.strip() if ok else ""
+        if not new or new == old:
+            return
+        if self.batch_id is None:  # 아직 목록이 없으면 이름만 바꿔 둔다
+            self.project_name = new
+            self._update_overall()
+            return
+        project_id = self.ctx.db.get_batch(self.batch_id)["project_id"]
+        try:
+            self.ctx.db.rename_project(project_id, new)
+        except ValueError as e:
+            QMessageBox.warning(self, "프로젝트 이름", str(e))
+            return
+        self.project_name = new
+        # 이미 저장된 영상 폴더도 새 이름으로 옮긴다 (같은 이름 폴더가 있거나 사용 중이면 그대로 둔다)
+        src, dst = self._project_folder(old), self._project_folder(new)
+        note = ""
+        if src.exists() and src != dst:
+            if dst.exists():
+                note = f"\n\n'{dst.name}' 폴더가 이미 있어 기존 영상은 '{src.name}' 폴더에 그대로 둡니다."
+            else:
+                try:
+                    src.rename(dst)
+                    self.ctx.db.move_asset_paths(str(src), str(dst))
+                    note = f"\n\n저장 폴더 이름도 '{dst.name}'(으)로 바꿨습니다."
+                except OSError as e:
+                    note = f"\n\n폴더 이름은 바꾸지 못했습니다 (파일이 열려 있을 수 있음): {e.strerror or e}"
+        self._append_log(f"프로젝트 이름 변경: {old} → {new}")
+        self._update_overall()
+        self._refresh()
+        if note:
+            QMessageBox.information(self, "프로젝트 이름", f"'{new}'(으)로 바꿨습니다.{note}")
+
+    def _storage(self):
+        StorageDialog(self).exec()
 
     def _obs_test(self):
         ObsSetupDialog(self.ctx, self).exec()

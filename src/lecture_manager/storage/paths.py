@@ -31,6 +31,11 @@ def lecture_dir(projects_dir: Path, course: str, lecture_id: int, title: str) ->
     return Path(projects_dir) / safe_filename(course, fallback="course") / f"{lecture_id}_{safe_filename(title, 60)}"
 
 
+def project_dir(projects_dir: Path, name: str, media_folder: str | None = None) -> Path:
+    """프로젝트 영상 폴더: 직접 지정한 폴더가 있으면 그곳, 없으면 <저장 폴더>/<프로젝트 이름>."""
+    return Path(media_folder) if media_folder else Path(projects_dir) / safe_filename(name, fallback="course")
+
+
 def ensure_lecture_dirs(base: Path) -> dict[str, Path]:
     dirs = {name: base / name for name in ("source", "metadata", "logs")}
     for d in dirs.values():
