@@ -58,6 +58,15 @@ python -m lecture_manager.batch_cli resume
 - Windows: `D:\AI_Lecture_Manager` (D: 드라이브가 없으면 `%USERPROFILE%\AI_Lecture_Manager`)
 - macOS: `~/AI_Lecture_Manager`
 
+### 실행파일 만들기
+```
+pip install -e ".[all,build]"
+python scripts/build_exe.py            # 폴더형 → dist/LectureManager/LectureManager.exe (macOS: dist/LectureManager.app)
+python scripts/build_exe.py --onefile  # 단일 파일 (첫 실행이 느림)
+python scripts/build_exe.py --console  # 오류 확인용 콘솔 창 표시
+```
+Chrome, OBS, FFmpeg는 포함되지 않으므로 실행하는 PC에 따로 설치되어 있어야 합니다. macOS 빌드는 Mac에서 해야 합니다.
+
 ## 3. 처리하지 않는 것 (의도된 동작)
 - DRM 보호 영상: 다운로드·녹화 모두 하지 않고 건너뜁니다.
 - 로그인 정보·쿠키를 다운로더에 넘기지 않습니다. 인증이 필요한 영상은 사용자가 직접 로그인한 Chrome 화면을 녹화하는 방식으로만 수집합니다.
