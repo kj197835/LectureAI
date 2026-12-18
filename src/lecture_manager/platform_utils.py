@@ -1,0 +1,90 @@
+"""Windows / macOS 차이를 한곳에 모은 모듈.
+
+- 기본 데이터 경로
+- 외부 실행 파일(ffprobe 등) 찾기: macOS 에서 Finder/IDE 로 실행하면 Homebrew 경로가 PATH 에 없는 경우가 많다
+- 녹화 중 절전 방지: Windows SetThreadExecutionState / macOS caffeinate
+- 자격 증명 저장소 이름 (Windows 자격 증명 관리자 / macOS 키체인)
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Iterator
+
+log = logging.getLogger(__name__)
+
+IS_WINDOWS = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+
+_EXTRA_BIN_DIRS = {
+    "darwin": ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"],
+    "win32": [r"C:\ffmpeg\bin", r"C:\Program Files\ffmpeg\bin"],
+}
+
+
+def default_root() -> Path:
+    """Windows: D: 드라이브가 있으면 D:\\AI_Lecture_Manager (요구사항서 5장), 없으면 홈 폴더.
+    macOS/Linux: ~/AI_Lecture_Manager."""
+    if IS_WINDOWS and Path("D:/").exists():
+        return Path(r"D:\AI_Lecture_Manager")
+    return Path.home() / "AI_Lecture_Manager"
+
+
+def find_executable(name: str) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    exe = f"{name}.exe" if IS_WINDOWS else name
+    for d in _EXTRA_BIN_DIRS.get(sys.platform, []):
+        candidate = Path(d) / exe
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def no_window_flags() -> int:
+    """Windows 에서 콘솔 창이 깜박이지 않도록 하는 subprocess 플래그 (다른 OS 는 0)."""
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
+
+
+def credential_store_name() -> str:
+    if IS_WINDOWS:
+        return "Windows 자격 증명 관리자"
+    if IS_MAC:
+        return "macOS 키체인"
+    return "시스템 키링"
+
+
+@contextlib.contextmanager
+def keep_awake(reason: str = "강의 녹화 중") -> Iterator[None]:
+    """녹화 중 시스템 절전·화면 꺼짐을 막는다. 실패해도 녹화는 계속한다."""
+    proc = None
+    try:
+        if IS_WINDOWS:
+            import ctypes
+
+            ES_CONTINUOUS, ES_SYSTEM_REQUIRED, ES_DISPLAY_REQUIRED = 0x80000000, 0x00000001, 0x00000002
+            ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+        elif IS_MAC and shutil.which("caffeinate"):
+            # -d 디스플레이, -i 유휴 절전, -s AC 전원 절전 방지. -w: 이 프로세스가 끝나면 자동 해제
+            proc = subprocess.Popen(["caffeinate", "-dis", "-w", str(os.getpid())])
+    except Exception as e:
+        log.warning("절전 방지를 설정하지 못했습니다: %s", e)
+    try:
+        yield
+    finally:
+        try:
+            if IS_WINDOWS:
+                import ctypes
+
+                ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
+            elif proc is not None:
+                proc.terminate()
+        except Exception:
+            pass

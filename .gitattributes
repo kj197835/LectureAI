@@ -1,0 +1,9 @@
+# Windows/macOS 공동 개발: 저장소에는 LF 로 저장, PowerShell 스크립트만 CRLF
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.png binary
+*.jpg binary
+*.ico binary
+*.mp4 binary
+*.mkv binary

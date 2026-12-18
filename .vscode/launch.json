@@ -1,0 +1,30 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Lecture Manager (UI)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "lecture_manager",
+      "cwd": "${workspaceFolder}",
+      "env": { "PYTHONPATH": "${workspaceFolder}/src" }
+    },
+    {
+      "name": "Batch CLI: dry-run urls.txt",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "lecture_manager.batch_cli",
+      "args": ["run", "urls.txt", "--dry-run"],
+      "cwd": "${workspaceFolder}",
+      "env": { "PYTHONPATH": "${workspaceFolder}/src" }
+    },
+    {
+      "name": "Tests",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "pytest",
+      "args": ["-q"],
+      "cwd": "${workspaceFolder}"
+    }
+  ]
+}

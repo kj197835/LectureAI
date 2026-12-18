@@ -1,0 +1,68 @@
+"""OS 공통 동작과 UI 기본 동작 (Windows / macOS CI 양쪽에서 실행)."""
+
+import logging
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+from lecture_manager import platform_utils
+from lecture_manager.config import AppSettings
+from lecture_manager.storage.paths import safe_filename
+
+
+def test_default_root_is_absolute_and_os_appropriate():
+    root = platform_utils.default_root()
+    assert root.is_absolute() and root.name == "AI_Lecture_Manager"
+    if sys.platform != "win32":
+        assert root.parent == Path.home()
+
+
+def test_settings_roundtrip(tmp_path):
+    s = AppSettings(root_path=tmp_path, obs_scene="Lecture")
+    s.save()
+    loaded = AppSettings.load(tmp_path)
+    assert loaded.root_path == tmp_path and loaded.obs_scene == "Lecture"
+    assert "password" not in (tmp_path / "settings" / "settings.json").read_text(encoding="utf-8").lower()
+
+
+def test_korean_names_are_nfc_on_every_os():
+    nfd = "간검"  # macOS 가 돌려줄 수 있는 '간검' (NFD)
+    assert safe_filename(nfd) == "간검"
+
+
+def test_keep_awake_never_raises():
+    with platform_utils.keep_awake():
+        pass
+
+
+def test_find_executable_missing():
+    assert platform_utils.find_executable("definitely-not-a-real-tool-xyz") is None
+
+
+def test_ui_smoke(tmp_path, monkeypatch):
+    pytest.importorskip("PySide6")
+    monkeypatch.setenv("QT_QPA_PLATFORM", os.environ.get("QT_QPA_PLATFORM", "offscreen"))
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: None))
+    from lecture_manager.app_context import AppContext
+    from lecture_manager.ui.batch_recording_window import BatchRecordingWindow
+
+    app = QApplication.instance() or QApplication([])
+    ctx = AppContext(AppSettings(root_path=tmp_path))
+    w = BatchRecordingWindow(ctx)
+    w._add_urls("https://www.youtube.com/watch?v=a | 1강\nhttps://example.com/b\nnot-a-url")
+    assert w.table.rowCount() == 2
+    assert w.table.item(0, 4).text() == "자동"
+    w.table.selectRow(1)
+    w._move(-1)
+    assert w.table.item(0, 1).text() == "https://example.com/b"
+    w.close()
+    ctx.db.close()
+    root_logger = logging.getLogger()
+    for h in list(root_logger.handlers):  # Windows 에서 tmp 폴더 삭제가 가능하도록 로그 파일 닫기
+        if getattr(h, "baseFilename", "").startswith(str(tmp_path)):
+            h.close()
+            root_logger.removeHandler(h)

@@ -1,0 +1,574 @@
+"""여러 URL 연속 수집 실행기 (F04 + F06 + F10 + F11).
+
+항목마다 수집 방식(auto / download / record):
+  auto     : 공개 영상 확인(yt-dlp, 쿠키 없음) → 다운로드 허용(사이트 정책 또는 CC 라이선스)이면 다운로드.
+             로그인·회원 전용 등 인증이 필요하거나 직접 받을 영상이 없으면 → 녹화로 전환.
+  download : 다운로드만
+  record   : 녹화만
+OBS·Chrome 은 녹화가 실제로 필요한 항목에서만 시작한다 (다운로드만 하는 목록은 OBS 없이 동작).
+
+녹화 흐름:
+  정책 확인 → 저장 공간 확인 → 페이지 열기(로그인/접근 오류 감지) → <video> 탐색(DRM 이면 건너뜀)
+  → OBS 녹화 시작 → 재생 → 종료 감지 → OBS 녹화 종료 → 파일 이동·검증·체크섬·중복 확인 → DB/JSON 기록
+
+대기열 제어:
+  - 일시정지: 현재 항목을 끝까지 녹화한 뒤 멈춘다 (요구사항서 4장: 일시정지는 대기열 기준).
+  - 건너뛰기: 현재 항목의 녹화를 즉시 종료하고 다음 항목으로.
+  - 중지: 현재 항목을 취소하고 실행 종료 (남은 항목은 대기 상태로 보존 → 나중에 이어서 실행).
+  - 로그인 필요·저장 공간 부족: 자동으로 일시정지하고 사용자에게 알림 → 해결 후 재개.
+
+UI 와 분리되어 있으며, run() 은 작업 스레드에서 호출한다.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import shutil
+import threading
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+from lecture_manager.acquisition.obs_capture import ObsUnavailableError, Recorder
+from lecture_manager.acquisition.public_download import (
+    DownloadCancelledByUser, Downloader, DownloadProbeError, YtDlpDownloader,
+)
+from lecture_manager.browser.chrome_session import BrowserController, PageAccessError, VideoState
+from lecture_manager.config import AppSettings
+from lecture_manager.domain.models import AcquireMethod, BatchOptions, EndDetection, Job, JobStatus, Lecture, RUNNABLE_STATUSES
+from lecture_manager.platform_utils import keep_awake
+from lecture_manager.media.probe import MediaInfo, MediaValidationError, probe_media, sha256_file
+from lecture_manager.storage.db import Database
+from lecture_manager.storage.paths import ensure_lecture_dirs, free_space_mb, lecture_dir, move_into_place, safe_filename
+
+log = logging.getLogger(__name__)
+
+
+class _Skip(Exception):
+    """현재 항목을 '건너뜀' 처리 (재시도 없음)."""
+
+
+class _Fatal(Exception):
+    """현재 항목 실패 (재시도 없음)."""
+
+
+class _Retryable(Exception):
+    """일시적 오류 (max_attempts 까지 재시도)."""
+
+
+class _NeedsUser(Exception):
+    """사용자 조치가 필요 → 대기열 일시정지 후 같은 항목부터 재개."""
+
+
+class _UserSkip(Exception):
+    pass
+
+
+class _UserCancel(Exception):
+    pass
+
+
+@dataclass
+class BatchCallbacks:
+    on_job_update: Callable[[Job], None] = lambda job: None
+    on_log: Callable[[str], None] = lambda msg: None
+    on_attention: Callable[[str], None] = lambda msg: None   # 사용자 조치 필요 (로그인 등)
+    on_state: Callable[[str], None] = lambda state: None     # running / paused / stopped
+
+
+@dataclass
+class RecordingResult:
+    end_reason: str
+    started_at: str
+    ended_at: str
+    raw_path: Path
+
+
+class BatchRecordingRunner:
+    def __init__(self, db: Database, settings: AppSettings, batch_id: int,
+                 recorder_factory: Callable[[], Recorder],
+                 browser_factory: Callable[[], BrowserController],
+                 callbacks: BatchCallbacks | None = None,
+                 probe: Callable[[Path], MediaInfo] = probe_media,
+                 downloader_factory: Callable[[], Downloader] | None = None):
+        self.db, self.settings, self.batch_id = db, settings, batch_id
+        self.recorder_factory, self.browser_factory = recorder_factory, browser_factory
+        self.cb = callbacks or BatchCallbacks()
+        self.probe = probe
+        self.options: BatchOptions = db.batch_options(batch_id)
+        self.downloader: Downloader = (downloader_factory or (lambda: YtDlpDownloader(self.options.max_height)))()
+        self.recorder: Recorder | None = None
+        self.browser: BrowserController | None = None
+        self.current_job_id: int | None = None
+        self._pause_requested = threading.Event()
+        self._skip = threading.Event()
+        self._cancel = threading.Event()
+        self._wake = threading.Event()
+        self._recording = False
+
+    # ---- controls (다른 스레드에서 호출) ----------------------------
+    def request_pause(self) -> None:
+        self._pause_requested.set()
+        self._log("일시정지 요청: 현재 항목이 끝나면 멈춥니다")
+
+    def resume(self) -> None:
+        self._pause_requested.clear()
+        self._wake.set()
+
+    def skip_current(self) -> None:
+        self._skip.set()
+        self._wake.set()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+        self._wake.set()
+
+    @property
+    def paused(self) -> bool:
+        return self._pause_requested.is_set()
+
+    # ---- helpers ----------------------------------------------------
+    def _log(self, msg: str) -> None:
+        log.info(msg)
+        self.cb.on_log(msg)
+
+    def _update(self, job_id: int, **kw) -> None:
+        self.db.update_job(job_id, **kw)
+        self.cb.on_job_update(self.db.get_job(job_id))
+
+    def _sleep(self, seconds: float) -> None:
+        """건너뛰기/중지에 즉시 반응하는 대기."""
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            self._check_interrupt()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self._wake.wait(min(remaining, 0.5))
+            self._wake.clear()
+
+    def _check_interrupt(self) -> None:
+        if self._cancel.is_set():
+            raise _UserCancel()
+        if self._skip.is_set():
+            self._skip.clear()
+            raise _UserSkip()
+
+    def _wait_while_paused(self) -> None:
+        if not self._pause_requested.is_set():
+            return
+        self.cb.on_state("paused")
+        self._log("대기열 일시정지됨 – '재개'를 누르면 계속합니다")
+        while self._pause_requested.is_set() and not self._cancel.is_set():
+            self._wake.wait(0.5)
+            self._wake.clear()
+        self._skip.clear()  # 일시정지 중 눌린 건너뛰기는 무시
+        if not self._cancel.is_set():
+            self.cb.on_state("running")
+            self._log("대기열 재개")
+
+    def _next_job(self) -> Job | None:
+        for job in self.db.batch_jobs(self.batch_id):  # 매번 다시 조회 → 실행 중 추가/순서 변경 반영
+            if job.status in RUNNABLE_STATUSES:
+                return job
+        return None
+
+    # ---- main loop --------------------------------------------------
+    def run(self) -> dict:
+        with keep_awake():
+            return self._run()
+
+    def _run(self) -> dict:
+        self.cb.on_state("running")
+        summary = {s.value: 0 for s in JobStatus}
+        try:
+            while not self._cancel.is_set():
+                self._wait_while_paused()
+                if self._cancel.is_set():
+                    break
+                job = self._next_job()
+                if job is None:
+                    break
+                self._run_job_with_retry(job)
+                if self._cancel.is_set():
+                    break
+                if self._next_job() is not None and not self._pause_requested.is_set():
+                    try:
+                        self._sleep(self.options.gap_seconds)
+                    except _UserSkip:
+                        pass
+                    except _UserCancel:
+                        break
+        except Exception as e:
+            log.exception("연속 수집 실행 오류")
+            self._log(f"연속 수집 실행 오류: {type(e).__name__}: {e}")
+            self.cb.on_attention(f"연속 수집을 계속할 수 없습니다: {e}")
+        finally:
+            self._safe_stop_recording()
+            if self.browser:
+                self.browser.close()
+            if self.recorder:
+                self.recorder.disconnect()
+            self.current_job_id = None
+            self.cb.on_state("stopped")
+        for job in self.db.batch_jobs(self.batch_id):
+            summary[job.status.value] += 1
+        self._log("연속 수집 종료: " + ", ".join(f"{k} {v}" for k, v in summary.items() if v))
+        self._write_report(summary)
+        return summary
+
+    def _run_job_with_retry(self, job: Job) -> None:
+        self.current_job_id = job.id
+        attempts = job.attempts
+        if job.status == JobStatus.INTERRUPTED:
+            self._log(f"[{job.position + 1}] 중단되었던 항목을 다시 녹화합니다")
+        while True:
+            attempts += 1
+            self._update(job.id, status=JobStatus.RUNNING, attempts=attempts, progress=0.0, error=None,
+                         message=f"시도 {attempts}/{self.options.max_attempts}")
+            try:
+                asset_path = self._process(self.db.get_job(job.id))
+                self._update(job.id, status=JobStatus.COMPLETED, progress=1.0, message=f"완료: {asset_path.name}")
+                return
+            except _NeedsUser as e:
+                self._update(job.id, status=JobStatus.PENDING, attempts=attempts - 1, message=str(e))
+                self._pause_requested.set()
+                self.cb.on_attention(str(e))
+                self._log(f"사용자 조치 필요: {e}")
+                return
+            except _UserSkip:
+                self._update(job.id, status=JobStatus.SKIPPED, message="사용자가 건너뜀")
+                return
+            except _UserCancel:
+                self._update(job.id, status=JobStatus.CANCELLED, message="사용자가 중지함")
+                return
+            except _Skip as e:
+                self._update(job.id, status=JobStatus.SKIPPED, error=str(e), message=str(e))
+                return
+            except _Fatal as e:
+                self._update(job.id, status=JobStatus.FAILED, error=str(e), message=str(e))
+                return
+            except ObsUnavailableError as e:  # OBS 미설치/미실행: 재시도 없이 다음 항목(다운로드 등) 계속
+                self._update(job.id, status=JobStatus.FAILED, error=str(e), message=f"녹화 불가: {e}")
+                return
+            except (_Retryable, MediaValidationError, Exception) as e:
+                if not isinstance(e, (_Retryable, MediaValidationError)):
+                    log.exception("예상치 못한 오류")
+                msg = str(e) if isinstance(e, _Retryable) else f"{type(e).__name__}: {e}"
+                if attempts >= self.options.max_attempts:
+                    self._update(job.id, status=JobStatus.FAILED, error=msg, message=f"실패: {msg}")
+                    return
+                self._log(f"[{job.position + 1}] 재시도 예정: {msg}")
+                try:
+                    self._sleep(3)
+                except _UserSkip:
+                    self._update(job.id, status=JobStatus.SKIPPED, message="사용자가 건너뜀")
+                    return
+                except _UserCancel:
+                    self._update(job.id, status=JobStatus.CANCELLED, message="사용자가 중지함")
+                    return
+            finally:
+                self._safe_stop_recording()
+
+    # ---- one item ---------------------------------------------------
+    def _process(self, job: Job) -> Path:
+        lecture = self.db.get_lecture(job.lecture_id)
+        try:
+            method = AcquireMethod(job.adapter)
+        except ValueError:  # v0.1 의 'obs_batch'
+            method = AcquireMethod.RECORD
+        if method in (AcquireMethod.AUTO, AcquireMethod.DOWNLOAD):
+            result = self._try_download(job, lecture, method)
+            if result is not None:
+                return result
+        return self._process_record(job, self.db.get_lecture(lecture.id))
+
+    # ---- download ---------------------------------------------------
+    def _try_download(self, job: Job, lecture: Lecture, method: AcquireMethod) -> Path | None:
+        """다운로드 성공 시 최종 경로, 녹화로 전환해야 하면 None."""
+        tag = f"[{job.position + 1}] {lecture.title or lecture.url}"
+        only = method == AcquireMethod.DOWNLOAD
+        self._update(job.id, message="공개 영상 확인 중")
+        try:
+            info = self.downloader.probe(lecture.url)
+        except DownloadProbeError as e:
+            if e.kind == DownloadProbeError.DRM:
+                raise _Skip("DRM 보호 영상입니다 – 다운로드·녹화하지 않습니다") from None
+            if e.kind == DownloadProbeError.UNAVAILABLE:
+                raise _Fatal(f"영상을 받을 수 없습니다: {e}") from None
+            if e.kind in (DownloadProbeError.AUTH_REQUIRED, DownloadProbeError.UNSUPPORTED) and not only:
+                why = "인증 필요" if e.kind == DownloadProbeError.AUTH_REQUIRED else "직접 받을 수 있는 영상 없음"
+                self._log(f"{tag}: 자동 다운로드 불가({why}) → 녹화로 전환")
+                return None
+            if e.kind == DownloadProbeError.NETWORK:
+                raise _Retryable(f"영상 정보 확인 실패: {e}") from None
+            raise _Fatal(f"다운로드 불가: {e}") from None
+        self._check_interrupt()
+
+        if self.db.is_download_allowed(lecture.url):
+            permission = "site_policy"
+        elif info.is_creative_commons:
+            permission = f"license: {info.license}"
+        else:
+            if not only and self.db.is_recording_allowed(lecture.url):
+                self._log(f"{tag}: 다운로드 허용 미확인 → 녹화로 전환")
+                return None
+            raise _Skip("이 사이트의 다운로드·녹화 허용이 확인되지 않았습니다 (사이트 허용 관리에서 확인 후 '다시 대기로')")
+
+        if not lecture.title and info.title:
+            self.db.update_lecture_title(lecture.id, info.title.strip()[:200])
+        if not lecture.expected_duration and info.duration:
+            self.db.update_lecture_duration(lecture.id, int(info.duration))
+        lecture = self.db.get_lecture(lecture.id)
+        tag = f"[{job.position + 1}] {lecture.title}"
+        self._check_disk(lecture, info.filesize_approx)
+
+        tmp = self.settings.settings_dir / "tmp" / f"job_{job.id}"
+        shutil.rmtree(tmp, ignore_errors=True)
+        self._log(f"{tag}: 다운로드 시작 ({info.extractor})")
+        self._update(job.id, message="다운로드 중")
+        try:
+            path = self.downloader.download(
+                lecture.url, tmp, on_progress=lambda v: self._progress(job, v),
+                should_stop=lambda: self._skip.is_set() or self._cancel.is_set())
+        except DownloadCancelledByUser:
+            shutil.rmtree(tmp, ignore_errors=True)
+            self._check_interrupt()
+            raise _UserCancel() from None
+        except DownloadProbeError as e:
+            shutil.rmtree(tmp, ignore_errors=True)
+            if e.kind == DownloadProbeError.AUTH_REQUIRED and not only:
+                self._log(f"{tag}: 다운로드 중 인증 필요 → 녹화로 전환")
+                return None
+            if e.kind == DownloadProbeError.DRM:
+                raise _Skip("DRM 보호 영상입니다") from None
+            raise _Retryable(f"다운로드 실패: {e}") from None
+        self._log(f"{tag}: 다운로드 완료")
+        self._update(job.id, message="파일 검증 중")
+        try:
+            return self._finalize(job, lecture, path, "public_download",
+                                  {"download": {**info.summary(), "permission": permission}})
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    # ---- record -----------------------------------------------------
+    def _ensure_recording_tools(self) -> None:
+        if self.recorder is None:
+            recorder = self.recorder_factory()
+            self._log(recorder.connect())  # 실패 시 ObsUnavailableError
+            self.recorder = recorder
+        if self.browser is None:
+            browser = self.browser_factory()
+            browser.start()
+            self.browser = browser
+
+    def _process_record(self, job: Job, lecture: Lecture) -> Path:
+        tag = f"[{job.position + 1}] {lecture.title or lecture.url}"
+        opts = self.options
+
+        if not self.db.is_recording_allowed(lecture.url):
+            raise _Skip("이 사이트의 녹화 허용 여부가 확인되지 않았습니다 (사이트 허용 관리에서 확인 후 재시도)")
+
+        self._check_disk(lecture)
+        self._ensure_recording_tools()
+
+        self._log(f"{tag}: 페이지 여는 중")
+        try:
+            page_title = self.browser.open(lecture.url)
+        except PageAccessError as e:
+            if e.kind == PageAccessError.LOGIN_REQUIRED:
+                raise _NeedsUser(str(e)) from None
+            if e.kind in (PageAccessError.ACCESS_DENIED, PageAccessError.NOT_FOUND):
+                raise _Fatal(f"{e} – 우회하지 않습니다") from None
+            raise _Retryable(str(e)) from None
+        if not lecture.title and page_title:
+            self.db.update_lecture_title(lecture.id, page_title.strip()[:200])
+            lecture = self.db.get_lecture(lecture.id)
+            tag = f"[{job.position + 1}] {lecture.title}"
+        self._check_interrupt()
+
+        mode = opts.end_detection
+        video: VideoState | None = None
+        if mode != EndDetection.DURATION:
+            video = self.browser.find_video(opts.video_wait_seconds)
+            if video and video.drm:
+                raise _Skip("DRM 보호 영상입니다 – 녹화하지 않습니다")
+            if video is None:
+                if mode == EndDetection.AUTO and lecture.expected_duration:
+                    self._log(f"{tag}: 영상 요소를 찾지 못해 예상 길이({lecture.expected_duration}s) 기준으로 녹화합니다")
+                    mode = EndDetection.DURATION
+                else:
+                    raise _Retryable("페이지에서 재생 가능한 영상을 찾지 못했습니다")
+        elif not lecture.expected_duration:
+            raise _Fatal("'예상 길이' 종료 방식에는 강의별 예상 길이가 필요합니다")
+
+        rec = self._record(job, lecture, video, mode, tag)
+        self._update(job.id, message="파일 검증 중")
+        self._wait_file_settled(rec.raw_path)
+        return self._finalize(job, lecture, rec.raw_path, "obs_recording", {"recording": {
+            "started_at": rec.started_at, "ended_at": rec.ended_at, "end_reason": rec.end_reason}})
+
+    def _check_disk(self, lecture: Lecture, known_bytes: int | None = None) -> None:
+        if known_bytes:
+            need_media = known_bytes / (1024 * 1024)
+        else:
+            need_media = (lecture.expected_duration or 3600) / 60 * self.settings.estimated_mb_per_minute
+        need = need_media + self.settings.min_free_space_mb
+        free = free_space_mb(self.settings.projects_dir)
+        if free < need:
+            raise _NeedsUser(f"저장 공간 부족: 여유 {free:,.0f} MB, 필요 약 {need:,.0f} MB. 공간 확보 후 '재개'를 누르세요.")
+
+    def _record(self, job: Job, lecture: Lecture, video: VideoState | None, mode: EndDetection,
+                tag: str) -> RecordingResult:
+        opts = self.options
+        self.recorder.start_recording()
+        self._recording = True
+        started = datetime.now()
+        self._log(f"{tag}: 녹화 시작")
+        self._sleep(opts.pre_roll_seconds)
+
+        if mode == EndDetection.DURATION:
+            try:
+                self.browser.play(opts.fullscreen)
+            except Exception:
+                self._log(f"{tag}: 자동 재생 실패 – 브라우저에서 직접 재생해 주세요")
+            end_reason = self._wait_duration(job, float(lecture.expected_duration))
+        else:
+            self.browser.play(opts.fullscreen)
+            end_reason = self._wait_video_end(job, lecture, video)
+
+        self.browser.stop_video()
+        self._sleep(opts.post_roll_seconds)
+        raw = self.recorder.stop_recording()
+        self._recording = False
+        self._log(f"{tag}: 녹화 종료 ({end_reason})")
+        return RecordingResult(end_reason, started.isoformat(timespec="seconds"),
+                               datetime.now().isoformat(timespec="seconds"), Path(raw))
+
+    def _wait_duration(self, job: Job, total: float) -> str:
+        start = time.monotonic()
+        while True:
+            elapsed = time.monotonic() - start
+            if elapsed >= total:
+                return "expected_duration"
+            self._progress(job, elapsed / total)
+            self._sleep(min(self.options.poll_interval_seconds, total - elapsed))
+
+    def _wait_video_end(self, job: Job, lecture: Lecture, video: VideoState) -> str:
+        opts = self.options
+        start = time.monotonic()
+        last_pos, last_move = -1.0, time.monotonic()
+        last_play_attempt = 0.0
+        while True:
+            self._sleep(opts.poll_interval_seconds)
+            st = self.browser.video_state()
+            now = time.monotonic()
+            duration = (st.duration if st and st.duration else None) or video.duration or lecture.expected_duration
+            limit = (duration or 4 * 3600) + opts.end_margin_seconds
+            if now - start > limit:
+                return "timeout"
+            if st is None:
+                if now - last_move > opts.stall_timeout_seconds:
+                    raise _Retryable("영상 요소가 사라졌습니다 (페이지 이동 또는 플레이어 오류)")
+                continue
+            if st.drm:
+                raise _Skip("재생 중 DRM 보호가 감지되었습니다 – 녹화하지 않습니다")
+            if st.ended or (duration and st.current_time >= duration - 0.5):
+                return "video_ended"
+            if duration:
+                self._progress(job, st.current_time / duration)
+            if st.current_time > last_pos + 0.1:
+                last_pos, last_move = st.current_time, now
+                continue
+            if st.paused and now - last_play_attempt > 10:  # 플레이어가 멈췄으면 한 번씩 재생 재시도
+                last_play_attempt = now
+                try:
+                    self.browser.play(False)
+                except Exception:
+                    pass
+            if now - last_move > opts.stall_timeout_seconds:
+                raise _Retryable(f"재생이 {opts.stall_timeout_seconds:.0f}초 동안 진행되지 않았습니다")
+
+    def _progress(self, job: Job, value: float) -> None:
+        value = max(0.0, min(0.99, value))
+        self.db.update_job(job.id, progress=value)
+        self.cb.on_job_update(self.db.get_job(job.id))
+
+    def _finalize(self, job: Job, lecture: Lecture, raw: Path, source_type: str, extra: dict) -> Path:
+        project = self.db.get_project(lecture.project_id)
+        base = lecture_dir(self.settings.projects_dir, lecture.course or project.name, lecture.id,
+                           lecture.title or f"lecture_{lecture.id}")
+        dirs = ensure_lecture_dirs(base)
+        final = move_into_place(raw, dirs["source"] / f"original_video{raw.suffix.lower() or '.mkv'}")
+        info = self.probe(final)
+        digest = sha256_file(final)
+        dupes = [a for a in self.db.find_assets_by_sha(digest)]
+        asset = self.db.add_media_asset(lecture.id, str(final), source_type, info.size, info.duration,
+                                        info.format, digest)
+        warnings = []
+        if dupes:
+            warnings.append(f"동일한 체크섬의 파일이 이미 있습니다: {dupes[0].path}")
+        if not info.probed:
+            warnings.append("ffprobe 미설치로 길이/형식 검증을 건너뜀")
+        if info.duration and lecture.expected_duration and info.duration < lecture.expected_duration * 0.8:
+            warnings.append(f"영상 길이({info.duration:.0f}s)가 예상 길이({lecture.expected_duration}s)보다 짧습니다")
+        meta = {
+            "lecture": asdict(lecture),
+            "asset": asdict(asset),
+            "job": {"batch_id": self.batch_id, "job_id": job.id, "source_type": source_type,
+                    "options": self.options.to_dict()},
+            **extra,
+            "warnings": warnings,
+        }
+        (dirs["metadata"] / "lecture.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        for w in warnings:
+            self._log(f"[{job.position + 1}] 경고: {w}")
+        return final
+
+    def _wait_file_settled(self, path: Path) -> None:
+        """OBS 가 파일 쓰기를 끝낼 때까지(크기 변화 없음) 기다린다."""
+        deadline = time.monotonic() + 60
+        last = -1
+        while time.monotonic() < deadline:
+            if path.exists():
+                size = path.stat().st_size
+                if size == last and size > 0:
+                    return
+                last = size
+            time.sleep(max(0.05, self.options.file_settle_seconds / 2))
+        if not path.exists():
+            raise MediaValidationError(f"OBS 녹화 파일을 찾을 수 없습니다: {path}")
+
+    def _safe_stop_recording(self) -> None:
+        if not self._recording or self.recorder is None:
+            return
+        self._recording = False
+        try:
+            if self.browser:
+                self.browser.stop_video()
+            path = self.recorder.stop_recording()
+            self._log(f"녹화를 중단했습니다. 부분 녹화 파일(등록되지 않음): {path}")
+        except Exception as e:
+            self._log(f"녹화 중단 중 오류: {type(e).__name__}")
+
+    def _write_report(self, summary: dict) -> None:
+        try:
+            out = self.settings.settings_dir / "reports"
+            out.mkdir(parents=True, exist_ok=True)
+            rows = []
+            for job in self.db.batch_jobs(self.batch_id):
+                lec = self.db.get_lecture(job.lecture_id)
+                rows.append({"position": job.position + 1, "url": lec.url, "title": lec.title,
+                             "status": job.status.value, "attempts": job.attempts, "message": job.message,
+                             "error": job.error,
+                             "files": [a.path for a in self.db.assets_for_lecture(lec.id)]})
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            path = out / f"batch_{self.batch_id}_{stamp}.json"
+            path.write_text(json.dumps({"batch_id": self.batch_id, "summary": summary, "items": rows},
+                                       ensure_ascii=False, indent=2), encoding="utf-8")
+            self._log(f"결과 보고서: {path}")
+        except Exception as e:
+            self._log(f"보고서 작성 실패: {e}")
