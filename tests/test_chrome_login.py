@@ -65,3 +65,16 @@ def test_login_form_page_is_not_recorded(tmp_path):
         assert e.value.kind == C.PageAccessError.LOGIN_REQUIRED
     finally:
         browser.close()
+
+
+@pytest.mark.skipif(not os.environ.get("RUN_BROWSER_TESTS"), reason="실제 Chrome 필요 (RUN_BROWSER_TESTS=1)")
+def test_recording_chrome_keeps_sandbox(tmp_path):
+    """Playwright 기본값(--no-sandbox)을 쓰지 않는다 → Chrome 경고줄 없음, 보안 격리 유지."""
+    browser = C.PlaywrightChromeController(tmp_path / "profile")
+    browser.start()
+    try:
+        browser._page.goto("chrome://version")
+        flags = browser._page.locator("#command_line").inner_text().split()
+        assert "--no-sandbox" not in flags
+    finally:
+        browser.close()

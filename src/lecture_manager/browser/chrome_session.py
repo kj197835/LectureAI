@@ -180,9 +180,11 @@ class PlaywrightChromeController:
         # macOS: Playwright 기본값(--use-mock-keychain)을 빼야 로그인 창에서 만든 로그인 쿠키를 그대로 쓸 수 있다
         ignore = ["--mute-audio"] + (["--use-mock-keychain"] if IS_MAC else [])
         try:
+            # chromium_sandbox=True: Playwright 기본값은 --no-sandbox 를 붙여 Chrome 보안 격리를 끈다
+            # (Chrome 경고 "지원되지 않는 명령줄 플래그(--no-sandbox)"). 로그인한 실제 사이트를 여는 창이므로 반드시 켠다.
             self._ctx = self._pw.chromium.launch_persistent_context(
                 str(self.profile_dir), channel=self.channel or None, headless=False, no_viewport=True,
-                args=args, ignore_default_args=ignore,
+                args=args, ignore_default_args=ignore, chromium_sandbox=True,
             )
         except Exception as e:
             self._pw.stop()
