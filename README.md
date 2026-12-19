@@ -93,5 +93,5 @@ python -m pytest -q          # 전체 테스트 (UI 스모크 포함, 화면 없
 ```
 - 줄바꿈은 `.gitattributes`로 LF 통일(PowerShell 스크립트만 CRLF). 에디터는 `.editorconfig`를 따릅니다.
 - OS별 차이는 [platform_utils.py](src/lecture_manager/platform_utils.py)에 모아 두었습니다 (기본 경로, 실행 파일 탐색, 절전 방지, 자격 증명 저장소).
-- GitHub Actions가 Windows·macOS × Python 3.11·3.13·3.14에서 테스트합니다 ([tests.yml](.github/workflows/tests.yml)).
+- GitHub Actions가 Windows·macOS × Python 3.11·3.13에서 테스트합니다 ([tests.yml](.github/workflows/tests.yml)).
 - VS Code: `.vscode/launch.json`에 UI·CLI·테스트 실행 구성이 있습니다.
