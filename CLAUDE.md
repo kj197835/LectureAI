@@ -4,7 +4,7 @@
 사용자가 "발행해줘", "릴리즈해줘" 등으로 요청하면 다음을 모두 한다.
 1. 변경 사항을 커밋하고 main에 푸쉬한다 (먼저 원격 main을 pull 해 합친다).
 2. 맥에서 `.venv/bin/python scripts/release.py`를 실행한다. 이 스크립트가
-   - 맥 앱을 빌드해 설치 파일(`LectureAI-<버전>-macOS-arm64.dmg`)을 만들고,
+   - 맥 앱을 빌드해 설치 파일(`LectureAI-<버전>-macOS-arm64.pkg`, Applications에 설치)을 만들고,
    - GitHub 릴리즈 `v<버전>`을 만들어 올리고,
    - GitHub Actions `release-windows.yml`로 Windows 설치 파일(`LectureAI-<버전>-Windows-Setup.exe`)을 빌드해 같은 릴리즈에 올린 뒤,
    - 릴리즈에 맥·Windows 설치 파일이 각각 최신 1개만 있는지 확인한다.

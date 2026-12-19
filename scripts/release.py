@@ -3,7 +3,7 @@
     .venv/bin/python scripts/release.py
 
 1. main 이 깨끗하고 GitHub(origin/main)과 같은지 확인한다 (커밋·푸쉬는 먼저 해 둔다).
-2. 맥 앱을 빌드해 설치 파일(.dmg)을 만든다.
+2. 맥 앱을 빌드해 설치 파일(.pkg, /Applications 에 설치)을 만든다.
 3. 기존 릴리즈를 모두 지우고(예전 버전의 git 태그는 남김) 현재 버전 태그(v<버전>)로 릴리즈를 새로 만든다.
    같은 버전으로 다시 발행하면 그 태그를 현재 커밋으로 옮긴다.
 4. GitHub Actions(release-windows)로 Windows 설치 파일을 빌드해 같은 릴리즈에 올린다.
@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
+import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_exe import APP_NAME, PRODUCT, ROOT, app_version  # noqa: E402
+
+BUNDLE_ID = "com.lecturemanager.app"
 
 WORKFLOW = "release-windows.yml"
 
@@ -57,21 +60,43 @@ def check_git() -> str:
     return head
 
 
-def build_dmg(version: str) -> Path:
+def build_pkg(version: str) -> Path:
+    """앱을 /Applications 에 설치하는 macOS 설치 패키지(.pkg)를 만든다."""
     run(sys.executable, str(ROOT / "scripts" / "build_exe.py"))
     app = ROOT / "dist" / f"{APP_NAME}.app"
     out_dir = ROOT / "dist" / "installer"
     out_dir.mkdir(parents=True, exist_ok=True)
-    dmg = out_dir / f"{PRODUCT}-{version}-macOS-arm64.dmg"
+    for old in out_dir.glob(f"{PRODUCT}-*-macOS-*"):
+        old.unlink()  # 예전 설치 파일
+    pkg = out_dir / f"{PRODUCT}-{version}-macOS-arm64.pkg"
     with tempfile.TemporaryDirectory() as tmp:
-        stage = Path(tmp) / PRODUCT
-        stage.mkdir()
-        run("ditto", str(app), str(stage / f"{APP_NAME}.app"))  # 서명·확장 속성 그대로 복사
-        os.symlink("/Applications", stage / "Applications")  # 끌어다 놓아 설치
-        run("hdiutil", "create", "-volname", f"{PRODUCT} {version}", "-srcfolder", str(stage),
-            "-fs", "HFS+", "-format", "UDZO", "-ov", str(dmg))
-    run("hdiutil", "verify", str(dmg))
-    return dmg
+        tmp = Path(tmp)
+        root = tmp / "root"
+        root.mkdir()
+        run("ditto", str(app), str(root / f"{APP_NAME}.app"))  # 서명·확장 속성 그대로 복사
+        # 같은 번들 ID 의 앱이 다른 곳(예: 개발 폴더)에 있으면 Installer 가 거기에 덮어쓰지 않도록 위치 고정
+        comp = tmp / "component.plist"
+        run("pkgbuild", "--analyze", "--root", str(root), str(comp))
+        bundles = plistlib.loads(comp.read_bytes())
+        for b in bundles:
+            b.update(BundleIsRelocatable=False, BundleIsVersionChecked=False, BundleOverwriteAction="upgrade")
+        comp.write_bytes(plistlib.dumps(bundles))
+        component = tmp / "component.pkg"
+        run("pkgbuild", "--root", str(root), "--component-plist", str(comp), "--install-location", "/Applications",
+            "--identifier", BUNDLE_ID, "--version", version, str(component))
+        dist = tmp / "distribution.xml"
+        run("productbuild", "--synthesize", "--package", str(component), str(dist))
+        xml = dist.read_text(encoding="utf-8")
+        extra = (f"    <title>{PRODUCT} {version}</title>\n"
+                 '    <options customize="never" require-scripts="false" hostArchitectures="arm64"/>\n'
+                 '    <allowed-os-versions><os-version min="13.0"/></allowed-os-versions>\n'
+                 '    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>\n')
+        xml = re.sub(r"[ \t]*<options\b[^>]*/>\n", "", xml)  # 자동 생성된 옵션(Intel 포함)은 아래 것으로 대체
+        xml = xml.replace('<installer-gui-script minSpecVersion="1">\n',
+                          '<installer-gui-script minSpecVersion="1">\n' + extra, 1)
+        dist.write_text(xml, encoding="utf-8")
+        run("productbuild", "--distribution", str(dist), "--package-path", str(tmp), str(pkg))
+    return pkg
 
 
 NOTES = """## {product} {version}
@@ -81,8 +106,8 @@ NOTES = """## {product} {version}
 | `{mac}` | macOS 13 이상, Apple Silicon(M1 이상) |
 | `{win}` | Windows 10/11 (64비트) |
 
-**macOS**: dmg 를 열고 `{app}.app` 을 Applications 로 끌어다 놓습니다. Apple 공증을 받지 않은 앱이라 처음 열 때 막히면
-시스템 설정 → 개인정보 보호 및 보안 → **그래도 열기**를 누릅니다.
+**macOS**: pkg 를 열어 안내대로 설치하면 Applications 폴더에 `{app}` 이 설치됩니다. Apple 공증을 받지 않은 설치 파일이라
+열 때 막히면 시스템 설정 → 개인정보 보호 및 보안 → **그래도 열기**를 누릅니다 (설치된 앱을 처음 열 때도 같음).
 
 **Windows**: 설치 파일을 실행합니다(관리자 권한 불필요). SmartScreen 경고가 나오면 **추가 정보 → 실행**을 누릅니다.
 
@@ -90,7 +115,7 @@ NOTES = """## {product} {version}
 """
 
 
-def publish(gh: str, version: str, head: str, dmg: Path) -> str:
+def publish(gh: str, version: str, head: str, mac_file: Path) -> str:
     tag = f"v{version}"
     releases = json.loads(run(gh, "release", "list", "--limit", "100", "--json", "tagName", capture=True) or "[]")
     for rel in releases:
@@ -100,9 +125,9 @@ def publish(gh: str, version: str, head: str, dmg: Path) -> str:
     if run("git", "ls-remote", "--tags", "origin", f"refs/tags/{tag}", capture=True):
         run("git", "push", "-q", "origin", f":refs/tags/{tag}")  # 릴리즈 없이 남아 있던 같은 태그
     run("git", "tag", "-d", tag, check=False, capture=True)
-    notes = NOTES.format(product=PRODUCT, version=version, app=APP_NAME, mac=dmg.name,
+    notes = NOTES.format(product=PRODUCT, version=version, app=APP_NAME, mac=mac_file.name,
                          win=f"{PRODUCT}-{version}-Windows-Setup.exe")
-    run(gh, "release", "create", tag, str(dmg), "--target", head, "--title", f"{PRODUCT} {version}", "--notes", notes)
+    run(gh, "release", "create", tag, str(mac_file), "--target", head, "--title", f"{PRODUCT} {version}", "--notes", notes)
     return tag
 
 
@@ -148,8 +173,8 @@ def main() -> int:
     gh = find_gh()
     version = app_version()
     head = check_git()
-    dmg = build_dmg(version)
-    tag = publish(gh, version, head, dmg)
+    pkg = build_pkg(version)
+    tag = publish(gh, version, head, pkg)
     if args.skip_windows:
         print(f"Windows 빌드를 건너뛰었습니다: {tag}")
         return 0
