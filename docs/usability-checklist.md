@@ -59,5 +59,5 @@ Windows PowerShell에서 아래 명령을 실행하면 임시 Chrome 창이 열�
 ```powershell
 $env:QT_QPA_PLATFORM = "offscreen"
 $env:RUN_BROWSER_TESTS = "1"
-.\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider
+python -B -m pytest -q -p no:cacheprovider
 ```

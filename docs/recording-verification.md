@@ -30,7 +30,7 @@ Windows에서 OBS Studio 33.0.3, obs-websocket 5.7.6, Chrome으로 확인했다.
 [녹화 경계 회귀 테스트](../tests/test_recording_boundaries.py) 14개는 OBS와 브라우저를 모의해 종료 응답 유실, 상태 전환 지연, 외부 녹화 보호, 재시도, 취소 및 파일 연결을 검사한다. 실제 OBS 검증은 별도 실험이다.
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests/test_recording_boundaries.py -q
+python -m pytest tests/test_recording_boundaries.py -q
 ```
 
 실제 강의 플랫폼에서 화면 잘림, 소리와 영상 동기화, 전체화면 전환, 다른 페이지나 iframe으로 이동하는 자동 재생은 추가 확인 대상이다. 영상 요소가 없는 수동 재생 모드에서는 예상 시간만으로 녹화하므로 실제 재생 완료를 보장할 수 없다.

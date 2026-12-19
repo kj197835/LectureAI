@@ -14,12 +14,12 @@
 | | Windows | macOS |
 |---|---|---|
 | Python 3.11+ (권장 3.14) | `winget install Python.Python.3.14` | 설치 스크립트가 자동으로 찾음. 없으면 [uv](https://docs.astral.sh/uv/)로 받음 (또는 `brew install python@3.14`) |
-| 프로젝트 설정 | `powershell -ExecutionPolicy Bypass -File scripts\setup.ps1` | `bash scripts/setup.sh` |
+| 프로젝트 설정 (가상환경 없이 PC의 Python에 설치) | `powershell -ExecutionPolicy Bypass -File scripts\setup.ps1` | `bash scripts/setup.sh` |
 | FFmpeg (권장) | `winget install Gyan.FFmpeg` | `brew install ffmpeg` |
 | Chrome (녹화용) | `winget install Google.Chrome` | `brew install --cask google-chrome` |
 | OBS (녹화용, 선택) | `winget install OBSProject.OBSStudio` | `brew install --cask obs` |
 
-- **macOS 기본 `/usr/bin/python3`(3.9)는 쓸 수 없습니다.** `scripts/setup.sh`는 `python3.14`~`python3.11`을 차례로 찾고, 없으면 uv가 설치돼 있을 때 Python 3.14를 받아 `.venv`를 만듭니다. 다른 파이썬을 쓰려면 `PYTHON=/경로/python3 bash scripts/setup.sh`.
+- **macOS 기본 `/usr/bin/python3`(3.9)는 쓸 수 없습니다.** `scripts/setup.sh`는 `python3.14`~`python3.11`을 차례로 찾고, 없으면 uv가 설치돼 있을 때 Python 3.14를 받습니다. 다른 파이썬을 쓰려면 `PYTHON=/경로/python3 bash scripts/setup.sh`.
 - FFmpeg가 있으면 고화질(영상+음성 병합) 다운로드와 길이·형식 검증을 합니다. 없으면 단일 파일 최고 화질로 받고 검증은 건너뜁니다.
 - OBS는 녹화가 필요한 항목에만 씁니다. 없어도 다운로드는 동작합니다.
 - OBS 연결: 앱의 **설정 → OBS 연결 도우미**가 설치 위치, 실행 여부, WebSocket 켜짐, 연결, 녹화 장면을 차례로 확인하고 다음에 할 일을 알려 줍니다. 설치되어 있지 않으면 다운로드 링크와 설치 명령을 보여 줍니다. 같은 PC의 OBS라면 포트·비밀번호를 OBS 설정에서 자동으로 읽으므로 따로 입력할 필요가 없습니다. 장면에는 디스플레이 캡처와 데스크톱 오디오를 넣어 두세요.
@@ -28,13 +28,15 @@
 
 ## 2. 실행
 
+가상환경(.venv)은 쓰지 않습니다. 설치 스크립트가 PC에 설치된 Python에 바로 설치합니다.
+
 ```powershell
 # Windows
-.venv\Scripts\python -m lecture_manager
+python -m lecture_manager
 ```
 ```bash
 # macOS
-.venv/bin/python -m lecture_manager
+python3 -m lecture_manager
 ```
 
 ### Anime Sunset 수집실
@@ -55,7 +57,7 @@
 
 **보관함**에서 프로젝트명이나 강의 제목으로 검색하고 영상 또는 폴더를 열 수 있습니다. **작업 기록**에서는 프로젝트명이나 목록 번호로 검색해 이전 목록을 열거나 이번 실행 로그를 확인할 수 있습니다. OBS 연결 도우미는 **설정**에 있습니다.
 
-CLI (두 OS 공통, `python`은 `.venv`의 파이썬):
+CLI (두 OS 공통, macOS에서는 `python` 대신 `python3`):
 ```bash
 python -m lecture_manager.batch_cli run urls.txt --project "DJ" --dry-run
 python -m lecture_manager.batch_cli run urls.txt --project "DJ" --method auto
