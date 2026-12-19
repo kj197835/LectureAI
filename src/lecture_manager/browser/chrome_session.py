@@ -8,7 +8,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -18,6 +20,28 @@ from typing import Callable, Protocol
 from lecture_manager.platform_utils import IS_MAC, IS_WINDOWS, clean_dll_search_for_children
 
 log = logging.getLogger(__name__)
+
+
+def hide_fullscreen_toolbar(profile_dir: Path) -> None:
+    """macOS Chrome 은 전체화면에서도 기본으로 탭·주소창(도구 막대)을 보여 준다
+    (보기 > '전체 화면 모드에서 항상 도구 막대 표시'). 녹화용 프로필에서만 이 설정을 꺼서 탭·주소창이 녹화되지 않게 한다.
+    Chrome 이 이 프로필로 실행 중이 아닐 때(시작 직전) 불러야 한다. 실패해도 녹화는 진행한다."""
+    prefs = Path(profile_dir) / "Default" / "Preferences"
+    try:
+        data = json.loads(prefs.read_text(encoding="utf-8")) if prefs.exists() else {}
+        browser = data.setdefault("browser", {}) if isinstance(data, dict) else None
+        if not isinstance(browser, dict):
+            log.warning("Chrome 설정 파일 형식을 알 수 없어 전체화면 도구 막대 설정을 건너뜁니다")
+            return
+        if browser.get("show_fullscreen_toolbar") is False:
+            return
+        browser["show_fullscreen_toolbar"] = False
+        prefs.parent.mkdir(parents=True, exist_ok=True)
+        tmp = prefs.with_name("Preferences.lectureai-tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, prefs)
+    except (OSError, ValueError) as e:
+        log.warning("Chrome 전체화면 도구 막대 설정 실패: %s", type(e).__name__)
 
 
 class PageAccessError(Exception):
@@ -193,6 +217,8 @@ class PlaywrightChromeController:
         except ImportError as e:
             raise RuntimeError("playwright 패키지가 필요합니다 (pip install playwright)") from e
         self.profile_dir.mkdir(parents=True, exist_ok=True)
+        if IS_MAC:
+            hide_fullscreen_toolbar(self.profile_dir)
         with clean_dll_search_for_children():  # Playwright 드라이버·Chrome 이 exe 의 DLL 폴더를 물려받지 않도록
             self._pw = sync_playwright().start()
         # 설치된 Chrome 사용 (Windows/macOS 공통, 별도 브라우저 다운로드 불필요).
@@ -312,11 +338,13 @@ class PlaywrightChromeController:
             return
         try:
             if self._frame.evaluate("() => !!document.fullscreenElement"):
+                self._fill_screen_with_window()
                 return
         except Exception:
             return
         try:
             self._set_window_state("fullscreen")
+            self._settle_fullscreen()
             self._filled = True
             video = self._frame.evaluate_handle("() => window.__lmVideo").as_element()
             if video is not None:
@@ -328,6 +356,27 @@ class PlaywrightChromeController:
             log.info("영상 전체화면이 거부되어 Chrome 창 전체화면 + 영상 확대로 대신합니다")
         except Exception as e:
             log.warning("전체화면 대체 실패: %s", type(e).__name__)
+
+    def _fill_screen_with_window(self) -> None:
+        """영상 전체화면은 됐지만 Chrome 창 안에서만 커진 경우(탭 안 전체화면) Chrome 창도 전체화면으로 바꾼다.
+        Playwright 는 모든 탭에 포커스 에뮬레이션(Emulation.setFocusEmulationEnabled)을 켜는데, Chrome 은 그 탭을
+        '캡처 중'으로 보고 영상 전체화면을 화면이 아닌 창 안에만 띄운다(macOS 에서 확인). 그대로 두면 메뉴 막대·Dock·
+        다른 창이 함께 녹화된다."""
+        try:
+            if self._window_bounds().get("windowState") == "fullscreen":
+                return  # 진짜 전체화면
+            self._set_window_state("fullscreen")
+            self._settle_fullscreen()
+            self._filled = True
+            log.info("영상 전체화면이 Chrome 창 안에만 적용되어 Chrome 창도 전체화면으로 바꿉니다")
+        except Exception as e:
+            log.warning("Chrome 창 전체화면 전환 실패: %s", type(e).__name__)
+
+    @staticmethod
+    def _settle_fullscreen() -> None:
+        """macOS 는 전체화면을 새 Space 로 옮기는 애니메이션(약 1초)이 있어, 끝나기 전에 녹화를 시작하지 않게 기다린다."""
+        if IS_MAC:
+            time.sleep(1.0)
 
     def _restore_view(self) -> None:
         if not getattr(self, "_filled", False):

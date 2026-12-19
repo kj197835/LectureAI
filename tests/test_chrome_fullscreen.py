@@ -59,9 +59,14 @@ def test_allowed_fullscreen_uses_real_fullscreen(tmp_path):
     try:
         ctl.prepare_video(True)
         assert ctl._page.evaluate("() => document.fullscreenElement?.tagName") == "VIDEO"
-        assert not getattr(ctl, "_filled", False)  # 대체 방식은 쓰지 않음
+        # 창 안에만 커지면(탭 안 전체화면) 메뉴 막대·Dock·탭·주소창이 녹화된다 → 영상이 화면 전체를 덮어야 한다
+        assert window_state(ctl) == "fullscreen"
+        w, h, sw, sh = ctl._page.evaluate("() => [innerWidth, innerHeight, screen.width, screen.height]")
+        assert (w, h) == (sw, sh)
+        assert ctl._page.evaluate("() => document.querySelectorAll('[data-lm-style]').length") == 0  # 영상 확대(CSS)는 안 씀
         ctl.stop_video()
         assert ctl._page.evaluate("() => document.fullscreenElement") is None
+        assert window_state(ctl) != "fullscreen"
     finally:
         ctl.close()
 
