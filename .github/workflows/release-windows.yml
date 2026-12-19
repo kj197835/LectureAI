@@ -1,7 +1,7 @@
 name: release-windows
 
-# scripts/release.py 가 GitHub 릴리즈를 만든 뒤 실행한다. 직접 실행할 때는 이미 있는 릴리즈 태그를 넣는다.
-# Windows 설치 파일을 빌드해 그 릴리즈에 올리고, 같은 릴리즈의 예전 Windows 파일은 지운다(최신 1개만 유지).
+# 예비용(수동 실행만). 평소 Windows 발행은 Windows PC 에서 python scripts/build_installer.py --upload 로 한다.
+# 직접 실행할 때는 이미 있는 릴리즈 태그를 넣는다. 그 릴리즈의 예전 Windows 파일만 지운다.
 on:
   workflow_dispatch:
     inputs:
