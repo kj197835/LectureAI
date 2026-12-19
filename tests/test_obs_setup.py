@@ -296,3 +296,38 @@ def test_user_sized_or_fitting_source_is_kept():
     c.transforms[(RECORDING_SCENE, 0)] = {"boundsType": "OBS_BOUNDS_STRETCH", "width": 500.0}  # 사용자가 직접 지정
     assert make_rec(c).fit_to_canvas(RECORDING_SCENE) == []
     assert c.transforms[(RECORDING_SCENE, 0)]["boundsType"] == "OBS_BOUNDS_STRETCH"
+
+
+def test_macos_screen_capture_gets_main_display_without_listing_monitors(monkeypatch):
+    """macOS 화면 캡처(screen_capture)의 모니터 목록 요청은 OBS 33 을 강제 종료시킨다 → 목록을 묻지 않는다."""
+    from lecture_manager.acquisition import obs_capture
+    from lecture_manager.acquisition.obs_capture import RECORDING_SCENE, SCREEN_SOURCE
+
+    monkeypatch.setattr(obs_capture, "main_display_uuid", lambda: "D0790158-DC9D-45E8-A7B4-E426923A1ACB")
+    c = FakeObsClient(kinds=("screen_capture", "sck_audio_capture"))
+
+    def crash(*a):
+        raise AssertionError("macOS 화면 캡처의 모니터 목록을 요청하면 OBS 가 종료된다")
+
+    c.get_input_properties_list_property_items = crash
+    done = make_rec(c).setup_recording_scene()
+    assert c.inputs[SCREEN_SOURCE] == "screen_capture"
+    assert c.settings[SCREEN_SOURCE] == {"display_uuid": "D0790158-DC9D-45E8-A7B4-E426923A1ACB"}
+    assert any("주 모니터" in d for d in done)
+    c.settings[SCREEN_SOURCE]["display_uuid"] = "OTHER"  # 사용자가 고른 모니터는 유지
+    assert make_rec(c).ensure_monitor_selected(RECORDING_SCENE) == []
+
+
+def test_macos_screen_capture_on_remote_obs_is_left_alone(monkeypatch):
+    from lecture_manager.acquisition import obs_capture
+    from lecture_manager.acquisition.obs_capture import RECORDING_SCENE, SCREEN_SOURCE, ObsWebsocketRecorder
+
+    monkeypatch.setattr(obs_capture, "main_display_uuid", lambda: "LOCAL-UUID")
+    c = FakeObsClient(kinds=("screen_capture",))
+    c.scenes[RECORDING_SCENE] = [SCREEN_SOURCE]
+    c.inputs[SCREEN_SOURCE] = "screen_capture"
+    c.current = RECORDING_SCENE
+    rec = ObsWebsocketRecorder(host="192.168.0.20")  # 다른 Mac 의 OBS: 이 Mac 의 모니터 UUID 는 맞지 않음
+    rec._client = c
+    assert rec.ensure_monitor_selected() == []
+    assert "display_uuid" not in getattr(c, "settings", {}).get(SCREEN_SOURCE, {})

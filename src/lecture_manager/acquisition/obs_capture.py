@@ -10,7 +10,11 @@ import time
 from pathlib import Path
 from typing import Protocol
 
+from lecture_manager.platform_utils import main_display_uuid
+
 log = logging.getLogger(__name__)
+
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}  # 주 모니터 UUID 는 이 PC 의 OBS 에만 맞다
 
 
 RECORDING_SCENE = "LectureAI 녹화"
@@ -133,11 +137,23 @@ class ObsWebsocketRecorder:
         fixed = []
         for item in c.get_scene_item_list(scene).scene_items:
             name = item["sourceName"]
-            prop = MONITOR_PROPERTY.get(inputs.get(name, ""))
+            kind = inputs.get(name, "")
+            prop = MONITOR_PROPERTY.get(kind)
             if not prop:
                 continue
             current = c.get_input_settings(name).input_settings.get(prop)
             if current not in _UNSET_MONITOR:
+                continue
+            if kind == "screen_capture":
+                # macOS: 이 소스의 모니터 목록을 요청(GetInputPropertiesListPropertyItems)하면 OBS 33 / obs-websocket 5.7
+                # 이 강제 종료된다. 목록 대신 이 Mac 의 주 모니터 UUID(OBS 와 같은 형식)를 직접 넣는다.
+                uuid = main_display_uuid() if self.host.strip().lower() in _LOCAL_HOSTS else None
+                if not uuid:
+                    log.warning("OBS '%s' 의 캡처 모니터를 자동으로 고르지 못했습니다. OBS에서 직접 선택하세요.", name)
+                    continue
+                c.set_input_settings(name, {prop: uuid}, True)
+                log.info("OBS '%s' 캡처 모니터 지정: 주 모니터 (%s)", name, uuid)
+                fixed.append((name, "주 모니터"))
                 continue
             choices = [i for i in c.get_input_properties_list_property_items(name, prop).property_items
                        if i.get("itemValue") not in _UNSET_MONITOR and i.get("itemEnabled", True)]

@@ -86,6 +86,49 @@ def clean_dll_search_for_children() -> Iterator[None]:
         k32.SetDllDirectoryW(previous)
 
 
+def main_display_uuid() -> str | None:
+    """macOS 주 모니터의 UUID (OBS '화면 캡처' 소스의 display_uuid 와 같은 형식). 다른 OS 나 실패 시 None.
+
+    OBS 의 macOS 화면 캡처도 CGDisplayCreateUUIDFromDisplayID → CFUUIDCreateString 으로 같은 값을 만든다.
+    """
+    if not IS_MAC:
+        return None
+    try:
+        import ctypes
+
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        create_uuid = None
+        for lib in (cg, "/System/Library/Frameworks/ColorSync.framework/ColorSync"):
+            lib = ctypes.CDLL(lib) if isinstance(lib, str) else lib
+            create_uuid = getattr(lib, "CGDisplayCreateUUIDFromDisplayID", None)
+            if create_uuid is not None:
+                break
+        if create_uuid is None:
+            return None
+        cg.CGMainDisplayID.restype = ctypes.c_uint32
+        create_uuid.argtypes, create_uuid.restype = [ctypes.c_uint32], ctypes.c_void_p
+        cf.CFUUIDCreateString.argtypes, cf.CFUUIDCreateString.restype = [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_void_p
+        cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+        cf.CFStringGetCString.restype = ctypes.c_bool
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        uuid = create_uuid(cg.CGMainDisplayID())
+        if not uuid:
+            return None
+        text = cf.CFUUIDCreateString(None, uuid)
+        try:
+            buf = ctypes.create_string_buffer(64)
+            ok = cf.CFStringGetCString(text, buf, len(buf), 0x08000100)  # kCFStringEncodingUTF8
+            return buf.value.decode() if ok and buf.value else None
+        finally:
+            if text:
+                cf.CFRelease(text)
+            cf.CFRelease(uuid)
+    except Exception as e:
+        log.warning("주 모니터 UUID 를 읽지 못했습니다: %s", type(e).__name__)
+        return None
+
+
 def credential_store_name() -> str:
     if IS_WINDOWS:
         return "Windows 자격 증명 관리자"
