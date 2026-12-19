@@ -82,6 +82,8 @@ def test_ui_smoke(tmp_path, monkeypatch):
     from PySide6.QtWidgets import QLabel
     assert not w.windowIcon().pixmap(32, 32).isNull()
     assert not w.findChild(QLabel, "appIcon").pixmap().isNull()
+    from lecture_manager import __version__
+    assert w.findChild(QLabel, "version").text() == f"v{__version__}"  # 작은 버전 표시
     assert w.edit.isEnabled() and w.delete_button.isEnabled()
     first = w.batch_id
     QTimer.singleShot(0, w.input_dialog.reject)

@@ -1,0 +1,60 @@
+name: release-windows
+
+# scripts/release.py 가 GitHub 릴리즈를 만든 뒤 실행한다. 직접 실행할 때는 이미 있는 릴리즈 태그를 넣는다.
+# Windows 설치 파일을 빌드해 그 릴리즈에 올리고, 같은 릴리즈의 예전 Windows 파일은 지운다(최신 1개만 유지).
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "릴리즈 태그 (예: v1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Check tag matches app version
+        shell: pwsh
+        run: |
+          $v = python -c "import sys; sys.path.insert(0, 'src'); import lecture_manager; print(lecture_manager.__version__)"
+          if ("v$v" -ne $env:TAG) { throw "태그 $env:TAG 와 앱 버전 v$v 가 다릅니다" }
+          "APP_VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[all,build]"
+
+      - name: Build exe
+        run: python scripts/build_exe.py
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DAppVersion=$env:APP_VERSION" packaging\windows\LectureAI.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC 실패 ($LASTEXITCODE)" }
+
+      - name: Upload to release (keep only the newest Windows file)
+        shell: pwsh
+        run: |
+          $file = Get-Item "dist\installer\LectureAI-$env:APP_VERSION-Windows-Setup.exe"
+          $old = gh release view $env:TAG --json assets -q ".assets[].name" | Where-Object { $_ -like "*Windows*" -and $_ -ne $file.Name }
+          foreach ($name in $old) { gh release delete-asset $env:TAG $name --yes }
+          gh release upload $env:TAG $file.FullName --clobber

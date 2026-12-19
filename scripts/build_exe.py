@@ -12,11 +12,55 @@ OBS, FFmpeg도 포함하지 않는다(선택 설치 도구).
 from __future__ import annotations
 
 import argparse
+import plistlib
+import re
+import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 APP_NAME = "LectureManager"
+PRODUCT = "LectureAI"
+
+
+def app_version() -> str:
+    """src/lecture_manager/__init__.py 의 __version__ (패키지를 import 하지 않고 읽는다)."""
+    text = (ROOT / "src" / "lecture_manager" / "__init__.py").read_text(encoding="utf-8")
+    return re.search(r'^__version__ = "([^"]+)"', text, re.M).group(1)
+
+
+def windows_version_file(version: str, path: Path) -> Path:
+    """exe 속성 창의 '파일 버전·제품 버전'. PyInstaller --version-file 형식."""
+    nums = [int(n) for n in re.findall(r"\d+", version)][:4]
+    nums += [0] * (4 - len(nums))
+    t = tuple(nums)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"""VSVersionInfo(
+  ffi=FixedFileInfo(filevers={t}, prodvers={t}, mask=0x3f, flags=0x0, OS=0x40004,
+                    fileType=0x1, subtype=0x0, date=(0, 0)),
+  kids=[
+    StringFileInfo([StringTable('041204b0', [
+      StringStruct('CompanyName', '{PRODUCT}'),
+      StringStruct('FileDescription', '{PRODUCT} - 강의 영상 수집'),
+      StringStruct('FileVersion', '{version}'),
+      StringStruct('InternalName', '{APP_NAME}'),
+      StringStruct('OriginalFilename', '{APP_NAME}.exe'),
+      StringStruct('ProductName', '{PRODUCT}'),
+      StringStruct('ProductVersion', '{version}')])]),
+    VarFileInfo([VarStruct('Translation', [0x0412, 1200])])
+  ]
+)
+""", encoding="utf-8")
+    return path
+
+
+def stamp_mac_version(app: Path, version: str) -> None:
+    """.app 의 Info.plist 에 버전을 넣고(Finder '정보 가져오기'에 보임) 다시 서명한다."""
+    plist = app / "Contents" / "Info.plist"
+    info = plistlib.loads(plist.read_bytes())
+    info.update(CFBundleShortVersionString=version, CFBundleVersion=version, CFBundleDisplayName=PRODUCT)
+    plist.write_bytes(plistlib.dumps(info))
+    subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app)], check=True)
 
 # 쓰지 않는 Qt 모듈은 빼서 용량을 줄인다.
 QT_EXCLUDES = [
@@ -60,8 +104,11 @@ def main() -> int:
     ]
     for mod in QT_EXCLUDES:
         opts += ["--exclude-module", mod]
+    version = app_version()
     if sys.platform == "darwin":
         opts += ["--osx-bundle-identifier", "com.lecturemanager.app"]
+    if sys.platform == "win32":
+        opts += ["--version-file", str(windows_version_file(version, ROOT / "build" / "version_info.txt"))]
     if sys.platform in ("win32", "darwin"):
         icon = "lectureai.icns" if sys.platform == "darwin" else "lectureai.ico"
         opts += ["--icon", str(ROOT / "src" / "lecture_manager" / "ui" / icon)]
@@ -70,11 +117,12 @@ def main() -> int:
 
     if sys.platform == "darwin":
         out = ROOT / "dist" / f"{APP_NAME}.app"
+        stamp_mac_version(out, version)
     elif args.onefile:
         out = ROOT / "dist" / f"{APP_NAME}.exe"
     else:
         out = ROOT / "dist" / APP_NAME / f"{APP_NAME}.exe"
-    print(f"\n빌드 완료: {out}")
+    print(f"\n빌드 완료 (버전 {version}): {out}")
     return 0
 
 

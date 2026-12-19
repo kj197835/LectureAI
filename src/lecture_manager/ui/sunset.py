@@ -50,6 +50,7 @@ STYLE = """
 QWidget { color:#282345; font-size:14px; }
 QMainWindow, QDialog, QMenu { background:#fff9f1; }
 QLabel#brand { font-size:23px; font-weight:800; }
+QLabel#version { color:#a8979c; font-size:11px; padding-bottom:5px; }
 QLabel#title { font-size:30px; font-weight:800; }
 QLabel#current { font-size:17px; font-weight:700; }
 QLabel#muted { color:#746579; }

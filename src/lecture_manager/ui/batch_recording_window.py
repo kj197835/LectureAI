@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from lecture_manager import __version__
 from lecture_manager.acquisition.obs_setup import LOCAL_HOSTS, find_obs, is_obs_running
 from lecture_manager.app_context import AppContext
 from lecture_manager.browser.chrome_session import SharedChrome
@@ -273,7 +274,11 @@ class BatchRecordingWindow(QMainWindow):
         nav.addWidget(logo)
         nav.addSpacing(5)
         nav.addWidget(QLabel("LectureAI", objectName="brand"))
-        nav.addSpacing(34)
+        nav.addSpacing(4)
+        version = QLabel(f"v{__version__}", objectName="version")
+        version.setToolTip(f"LectureAI 버전 {__version__}")
+        nav.addWidget(version, 0, Qt.AlignBottom)  # 로고 글자 아래쪽에 맞춘 작은 회색 글씨
+        nav.addSpacing(30)
         self.pages = QStackedWidget()
         self.tabs = []
         for index, title in enumerate(("수집실", "보관함", "작업 기록")):

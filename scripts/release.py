@@ -1,0 +1,162 @@
+"""발행: GitHub 릴리즈에 macOS·Windows 설치 파일을 올린다 (맥에서 실행).
+
+    .venv/bin/python scripts/release.py
+
+1. main 이 깨끗하고 GitHub(origin/main)과 같은지 확인한다 (커밋·푸쉬는 먼저 해 둔다).
+2. 맥 앱을 빌드해 설치 파일(.dmg)을 만든다.
+3. 기존 릴리즈를 모두 지우고(예전 버전의 git 태그는 남김) 현재 버전 태그(v<버전>)로 릴리즈를 새로 만든다.
+   같은 버전으로 다시 발행하면 그 태그를 현재 커밋으로 옮긴다.
+4. GitHub Actions(release-windows)로 Windows 설치 파일을 빌드해 같은 릴리즈에 올린다.
+5. 릴리즈에 맥·Windows 설치 파일이 각각 1개씩만 있는지 확인한다.
+
+버전은 src/lecture_manager/__init__.py 의 __version__ 이고, 사용자가 요청할 때만 올린다.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from build_exe import APP_NAME, PRODUCT, ROOT, app_version  # noqa: E402
+
+WORKFLOW = "release-windows.yml"
+
+
+def find_gh() -> str:
+    gh = shutil.which("gh") or str(Path.home() / ".local" / "bin" / "gh")
+    if not Path(gh).exists():
+        sys.exit("GitHub CLI(gh)가 필요합니다: https://cli.github.com")
+    return gh
+
+
+def run(*cmd: str, capture: bool = False, check: bool = True) -> str:
+    print("$", " ".join(cmd), flush=True)
+    r = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=capture, check=False)
+    if check and r.returncode != 0:
+        sys.exit(f"실패 ({r.returncode}): {' '.join(cmd)}\n{(r.stderr or '').strip()}")
+    return (r.stdout or "").strip() if capture else ""
+
+
+def check_git() -> str:
+    if run("git", "status", "--porcelain", capture=True):
+        sys.exit("커밋하지 않은 변경이 있습니다. 먼저 커밋하고 푸쉬하세요.")
+    if run("git", "branch", "--show-current", capture=True) != "main":
+        sys.exit("main 브랜치에서 실행하세요.")
+    run("git", "fetch", "-q", "origin", "main")
+    head, remote = run("git", "rev-parse", "HEAD", capture=True), run("git", "rev-parse", "origin/main", capture=True)
+    if head != remote:
+        sys.exit("main 이 GitHub(origin/main)과 다릅니다. 먼저 pull/push 하세요.")
+    return head
+
+
+def build_dmg(version: str) -> Path:
+    run(sys.executable, str(ROOT / "scripts" / "build_exe.py"))
+    app = ROOT / "dist" / f"{APP_NAME}.app"
+    out_dir = ROOT / "dist" / "installer"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dmg = out_dir / f"{PRODUCT}-{version}-macOS-arm64.dmg"
+    with tempfile.TemporaryDirectory() as tmp:
+        stage = Path(tmp) / PRODUCT
+        stage.mkdir()
+        run("ditto", str(app), str(stage / f"{APP_NAME}.app"))  # 서명·확장 속성 그대로 복사
+        os.symlink("/Applications", stage / "Applications")  # 끌어다 놓아 설치
+        run("hdiutil", "create", "-volname", f"{PRODUCT} {version}", "-srcfolder", str(stage),
+            "-fs", "HFS+", "-format", "UDZO", "-ov", str(dmg))
+    run("hdiutil", "verify", str(dmg))
+    return dmg
+
+
+NOTES = """## {product} {version}
+
+| 설치 파일 | 대상 |
+|---|---|
+| `{mac}` | macOS 13 이상, Apple Silicon(M1 이상) |
+| `{win}` | Windows 10/11 (64비트) |
+
+**macOS**: dmg 를 열고 `{app}.app` 을 Applications 로 끌어다 놓습니다. Apple 공증을 받지 않은 앱이라 처음 열 때 막히면
+시스템 설정 → 개인정보 보호 및 보안 → **그래도 열기**를 누릅니다.
+
+**Windows**: 설치 파일을 실행합니다(관리자 권한 불필요). SmartScreen 경고가 나오면 **추가 정보 → 실행**을 누릅니다.
+
+녹화 기능에는 Google Chrome 과 OBS Studio 가 필요합니다. 공개 영상 다운로드는 둘 없이도 됩니다.
+"""
+
+
+def publish(gh: str, version: str, head: str, dmg: Path) -> str:
+    tag = f"v{version}"
+    releases = json.loads(run(gh, "release", "list", "--limit", "100", "--json", "tagName", capture=True) or "[]")
+    for rel in releases:
+        old = rel["tagName"]
+        # 이전 버전 릴리즈와 그 파일은 지우고 git 태그는 남긴다. 같은 버전이면 태그도 지워 현재 커밋으로 다시 만든다.
+        run(gh, "release", "delete", old, "--yes", *(["--cleanup-tag"] if old == tag else []))
+    if run("git", "ls-remote", "--tags", "origin", f"refs/tags/{tag}", capture=True):
+        run("git", "push", "-q", "origin", f":refs/tags/{tag}")  # 릴리즈 없이 남아 있던 같은 태그
+    run("git", "tag", "-d", tag, check=False, capture=True)
+    notes = NOTES.format(product=PRODUCT, version=version, app=APP_NAME, mac=dmg.name,
+                         win=f"{PRODUCT}-{version}-Windows-Setup.exe")
+    run(gh, "release", "create", tag, str(dmg), "--target", head, "--title", f"{PRODUCT} {version}", "--notes", notes)
+    return tag
+
+
+def build_windows(gh: str, tag: str) -> None:
+    before = {r["databaseId"] for r in json.loads(run(
+        gh, "run", "list", "--workflow", WORKFLOW, "--limit", "20", "--json", "databaseId", capture=True) or "[]")}
+    run(gh, "workflow", "run", WORKFLOW, "--ref", "main", "-f", f"tag={tag}")
+    run_id = None
+    for _ in range(60):  # 실행이 목록에 나타날 때까지
+        time.sleep(3)
+        runs = json.loads(run(gh, "run", "list", "--workflow", WORKFLOW, "--limit", "20",
+                              "--json", "databaseId", capture=True) or "[]")
+        new = [r["databaseId"] for r in runs if r["databaseId"] not in before]
+        if new:
+            run_id = str(max(new))
+            break
+    if run_id is None:
+        sys.exit("Windows 빌드 워크플로 실행을 찾지 못했습니다. GitHub Actions 탭을 확인하세요.")
+    print(f"Windows 빌드 진행 중 (보통 10분 안팎): run {run_id}", flush=True)
+    run(gh, "run", "watch", run_id, "--exit-status", "--interval", "30")
+
+
+def verify(gh: str, tag: str) -> str:
+    info = json.loads(run(gh, "release", "view", tag, "--json", "assets,url", capture=True))
+    names = [a["name"] for a in info["assets"]]
+    mac = [n for n in names if "macOS" in n]
+    win = [n for n in names if "Windows" in n]
+    if len(mac) != 1 or len(win) != 1 or len(names) != 2:
+        sys.exit(f"릴리즈 파일이 예상과 다릅니다: {names}")
+    others = json.loads(run(gh, "release", "list", "--limit", "100", "--json", "tagName", capture=True) or "[]")
+    if [r["tagName"] for r in others] != [tag]:
+        sys.exit(f"다른 릴리즈가 남아 있습니다: {others}")
+    print(f"\n발행 완료: {info['url']}\n  - {mac[0]}\n  - {win[0]}")
+    return info["url"]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--skip-windows", action="store_true", help="Windows 설치 파일 빌드를 건너뜀 (확인용)")
+    args = ap.parse_args()
+    if sys.platform != "darwin":
+        sys.exit("맥에서 실행하세요 (Windows 설치 파일은 GitHub Actions 가 만듭니다).")
+    gh = find_gh()
+    version = app_version()
+    head = check_git()
+    dmg = build_dmg(version)
+    tag = publish(gh, version, head, dmg)
+    if args.skip_windows:
+        print(f"Windows 빌드를 건너뛰었습니다: {tag}")
+        return 0
+    build_windows(gh, tag)
+    verify(gh, tag)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

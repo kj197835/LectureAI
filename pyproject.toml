@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lecture-manager"
-version = "0.2.0"
+dynamic = ["version"]
 description = "AI Lecture Manager - 강의 영상 수집·관리 (MVP). Windows 10/11, macOS 13+"
 requires-python = ">=3.11"
 dependencies = []
@@ -22,6 +22,9 @@ all = ["PySide6>=6.6", "obsws-python>=1.6", "playwright>=1.40", "yt-dlp>=2024.1"
 [project.scripts]
 lecture-manager = "lecture_manager.__main__:main"
 lecture-batch = "lecture_manager.batch_cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "lecture_manager.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
