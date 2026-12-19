@@ -102,3 +102,22 @@ def test_drm_probe_is_skipped(env):
 ])
 def test_classify_error(msg, kind):
     assert classify_error(msg) == kind
+
+
+def test_download_prefers_widely_playable_codecs(tmp_path):
+    """같은 해상도라면 AV1/VP9·Opus 대신 어디서나 재생되는 H.264·AAC 를 고른다."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from lecture_manager.acquisition.public_download import YtDlpDownloader
+
+    out = tmp_path / "download.mp4"
+    out.write_bytes(b"x")
+    ydl = MagicMock()
+    ydl.return_value.__enter__.return_value.extract_info.return_value = {"requested_downloads": [{"filepath": str(out)}]}
+    dl = YtDlpDownloader(max_height=720)
+    dl._import = lambda: SimpleNamespace(YoutubeDL=ydl, utils=SimpleNamespace(DownloadCancelled=RuntimeError,
+                                                                               DownloadError=RuntimeError))
+    dl.download("https://www.youtube.com/watch?v=x", tmp_path, lambda p: None, lambda: False)
+    opts = ydl.call_args.args[0]
+    assert opts["format_sort"] == ["res:720", "vcodec:h264", "acodec:aac"]

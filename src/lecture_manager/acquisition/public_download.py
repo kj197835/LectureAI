@@ -172,6 +172,9 @@ class YtDlpDownloader:
                 final["path"] = d["info_dict"]["filepath"]
 
         opts = {**self._base_opts(), "format": fmt, "outtmpl": str(out_dir / "download.%(ext)s"),
+                # 같은 해상도면 H.264 + AAC 를 고른다. 기본 선택은 AV1/VP9 + Opus 가 되기 쉬운데, MP4 에 담아도
+                # Windows 기본 플레이어(AV1 확장 미설치)·QuickTime 등에서 재생되지 않거나 화면이 안 나올 수 있다.
+                "format_sort": [f"res:{h}", "vcodec:h264", "acodec:aac"],
                 "progress_hooks": [hook], "postprocessor_hooks": [post_hook],
                 "merge_output_format": "mp4" if has_ffmpeg else None, "overwrites": True}
         try:
