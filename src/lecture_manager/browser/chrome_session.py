@@ -367,11 +367,23 @@ class PlaywrightChromeController:
         finally:
             cdp.detach()
 
-    def _set_window_state(self, state: str) -> None:
+    def _set_window_state(self, state: str, settle_seconds: float = 3.0) -> None:
+        """창 상태를 바꾸고 실제로 바뀔 때까지 잠시 기다린다.
+
+        macOS 는 최소화한 창을 되살리는 동작이 애니메이션과 함께 비동기로 끝나므로, 곧바로 다음 상태(전체화면 등)를
+        요청하면 Chrome 이 '최소화된 창은 먼저 복원하라'며 거부한다. macOS 의 'maximized'(확대)는 'normal' 로
+        보고되기도 하므로 기다려도 바뀌지 않으면 그대로 진행한다.
+        """
         cdp = self._ctx.new_cdp_session(self._page)
         try:
             window = cdp.send("Browser.getWindowForTarget")["windowId"]
             cdp.send("Browser.setWindowBounds", {"windowId": window, "bounds": {"windowState": state}})
+            deadline = time.monotonic() + settle_seconds
+            while time.monotonic() < deadline:
+                current = cdp.send("Browser.getWindowBounds", {"windowId": window})["bounds"].get("windowState")
+                if current == state or (current != "minimized" and state in ("normal", "maximized")):
+                    return
+                time.sleep(0.05)
         finally:
             cdp.detach()
 
