@@ -26,6 +26,10 @@ SCREEN_CAPTURE_KINDS = ("monitor_capture", "screen_capture", "display_capture",
 # 화면 캡처 소스에서 '어느 모니터'를 고르는 설정 이름 (비어 있으면 아무것도 캡처되지 않음 → 빈 화면 녹화)
 MONITOR_PROPERTY = {"monitor_capture": "monitor_id", "screen_capture": "display_uuid", "display_capture": "display"}
 _UNSET_MONITOR = {None, "", "DUMMY"}
+# 녹화 파일 형식(OBS 프로필 RecFormat2). 하이브리드 MP4(OBS 30.2+)는 OBS 가 갑자기 꺼져도 그때까지의 파일을 살릴 수 있다.
+RECORDING_FORMAT = "hybrid_mp4"
+MP4_FORMATS = {"mp4", "hybrid_mp4", "fragmented_mp4"}
+_HYBRID_MP4_SINCE = (30, 2)
 DESKTOP_AUDIO_KINDS = ("wasapi_output_capture", "sck_audio_capture", "coreaudio_output_capture",
                        "pulse_output_capture")
 
@@ -121,9 +125,40 @@ class ObsWebsocketRecorder:
             if audio_kind and not has_audio:
                 self._add_source(c, scene, AUDIO_SOURCE, audio_kind, inputs)
                 done.append("데스크톱 소리 추가")
+        try:
+            note = self.ensure_mp4_recording()
+            if note:
+                done.append(note)
+        except Exception as e:  # 형식은 녹화에 꼭 필요하지 않으므로 장면 구성은 계속한다
+            log.warning("OBS 녹화 형식 확인 실패: %s", type(e).__name__)
         c.set_current_program_scene(scene)
         done.append(f"현재 장면을 '{scene}'(으)로 전환")
         return done
+
+    def ensure_mp4_recording(self) -> str | None:
+        """OBS 녹화 형식을 하이브리드 MP4 로 바꾼다. 바꿨으면 안내 문장, 이미 MP4 이거나 바꾸지 않았으면 None.
+
+        obs-websocket 으로 바꾼 형식은 OBS 를 다시 시작해야 실제 파일에 반영된다. 그 전에는 OBS 가 이전 형식(MOV)으로
+        쓰면서 확장자만 .mp4 를 붙이는데, 그런 파일은 stop_recording 에서 .mov 로 바로잡는다.
+        """
+        c = self._require()
+        if _version_tuple(c.get_version().obs_version) < _HYBRID_MP4_SINCE:
+            log.info("OBS 30.2 미만은 하이브리드 MP4 를 지원하지 않아 녹화 형식을 그대로 둡니다")
+            return None
+
+        def param(category: str, name: str):
+            r = c.get_profile_parameter(category, name)
+            return r.parameter_value or r.default_parameter_value
+
+        section = "AdvOut" if param("Output", "Mode") == "Advanced" else "SimpleOutput"
+        if section == "AdvOut" and param("AdvOut", "RecType") == "FFmpeg":
+            return None  # 사용자 지정 출력(FFmpeg) 은 사용자가 고른 형식을 존중
+        current = param(section, "RecFormat2")
+        if current in MP4_FORMATS:
+            return None
+        c.set_profile_parameter(section, "RecFormat2", RECORDING_FORMAT)
+        log.info("OBS 녹화 형식 변경: %s → %s", current, RECORDING_FORMAT)
+        return "녹화 형식을 하이브리드 MP4로 변경 (OBS를 한 번 껐다 켜면 적용)"
 
     def ensure_monitor_selected(self, scene: str | None = None) -> list[tuple[str, str]]:
         """장면의 화면 캡처 소스에 모니터가 지정되지 않았으면 주 모니터를 지정한다. [(소스, 모니터)] 반환.
@@ -260,7 +295,7 @@ class ObsWebsocketRecorder:
         path = getattr(resp, "output_path", None)
         if not path or not str(path).strip():
             raise ObsUnavailableError("녹화는 종료됐지만 OBS에서 파일 경로를 받지 못했습니다.")
-        return Path(path)
+        return _match_container_extension(Path(path))
 
     def is_recording(self) -> bool:
         return bool(self._require().get_record_status().output_active)
@@ -272,3 +307,36 @@ class ObsWebsocketRecorder:
             except Exception:
                 pass
             self._client = None
+
+
+def _version_tuple(version: str) -> tuple[int, ...]:
+    parts = []
+    for piece in str(version).split("."):
+        digits = "".join(ch for ch in piece if ch.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+    return tuple(parts)
+
+
+def _match_container_extension(path: Path) -> Path:
+    """확장자는 .mp4 인데 내용은 QuickTime(MOV) 인 파일을 .mov 로 바꾼다.
+    OBS 는 녹화 형식을 바꾼 뒤 다시 시작하기 전까지 이전 형식(MOV)으로 쓰면서 확장자만 .mp4 를 붙인다."""
+    if path.suffix.lower() != ".mp4":
+        return path
+    try:
+        with path.open("rb") as f:
+            head = f.read(12)
+    except OSError:  # 다른 PC 의 OBS 라 이 PC 에 파일이 없음 등
+        return path
+    if head[4:8] != b"ftyp" or not head[8:12].startswith(b"qt"):
+        return path
+    target = path.with_suffix(".mov")
+    if target.exists():
+        return path
+    try:
+        path.rename(target)
+    except OSError:
+        return path
+    log.warning("OBS가 MOV 내용을 .mp4 이름으로 저장해 .mov 로 바로잡았습니다. OBS를 다시 시작하면 MP4로 저장됩니다.")
+    return target

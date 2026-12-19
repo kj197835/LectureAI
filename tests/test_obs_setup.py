@@ -151,6 +151,18 @@ class FakeObsClient:
         self.scenes = {"장면": []}
         self.inputs = {"데스크탑 오디오": "wasapi_output_capture"} if desktop_audio else {}
         self.desktop_audio, self.kinds, self.current = desktop_audio, list(kinds), "장면"
+        self.version = "33.0.3"
+        self.profile = {("Output", "Mode"): "Simple", ("SimpleOutput", "RecFormat2"): "hybrid_mov",
+                        ("AdvOut", "RecFormat2"): "hybrid_mov", ("AdvOut", "RecType"): "Standard"}
+
+    def get_version(self):
+        return self.NS(obs_version=self.version, obs_web_socket_version="5.7.6")
+
+    def get_profile_parameter(self, category, name):
+        return self.NS(parameter_value=self.profile.get((category, name)), default_parameter_value=None)
+
+    def set_profile_parameter(self, category, name, value):
+        self.profile[(category, name)] = value
 
     def get_scene_list(self):
         return self.NS(scenes=[{"sceneName": n} for n in self.scenes])
@@ -227,7 +239,7 @@ def test_setup_recording_scene_creates_dedicated_scene():
     assert c.scenes["장면"] == []  # 기존 장면은 그대로
     assert c.scenes[RECORDING_SCENE] == [SCREEN_SOURCE]  # 전역 데스크톱 오디오가 있으니 소리는 추가 안 함
     assert c.inputs[SCREEN_SOURCE] == "monitor_capture" and c.current == RECORDING_SCENE
-    assert len(done) == 5  # 장면 + 화면 캡처 + 모니터 선택 + 캔버스 맞춤 + 장면 전환
+    assert len(done) == 6  # 장면 + 화면 캡처 + 모니터 선택 + 캔버스 맞춤 + 녹화 형식 + 장면 전환
     # 두 번 눌러도 중복으로 만들지 않는다
     make_rec(c).setup_recording_scene()
     assert c.scenes[RECORDING_SCENE] == [SCREEN_SOURCE]
@@ -331,3 +343,91 @@ def test_macos_screen_capture_on_remote_obs_is_left_alone(monkeypatch):
     rec._client = c
     assert rec.ensure_monitor_selected() == []
     assert "display_uuid" not in getattr(c, "settings", {}).get(SCREEN_SOURCE, {})
+
+
+# --- 녹화 파일 형식: MP4 ---
+
+def test_setup_switches_recording_format_to_hybrid_mp4():
+    c = FakeObsClient()
+    done = make_rec(c).setup_recording_scene()
+    assert c.profile[("SimpleOutput", "RecFormat2")] == "hybrid_mp4"
+    assert any("MP4" in line and "껐다 켜면" in line for line in done)  # OBS 재시작 안내
+    assert c.profile[("AdvOut", "RecFormat2")] == "hybrid_mov"  # 쓰지 않는 출력 모드는 그대로
+    again = make_rec(c).setup_recording_scene()
+    assert not any("MP4" in line for line in again)  # 이미 MP4 면 다시 안내하지 않음
+
+
+def test_advanced_output_mode_changes_its_own_format():
+    c = FakeObsClient()
+    c.profile[("Output", "Mode")] = "Advanced"
+    make_rec(c).setup_recording_scene()
+    assert c.profile[("AdvOut", "RecFormat2")] == "hybrid_mp4"
+    assert c.profile[("SimpleOutput", "RecFormat2")] == "hybrid_mov"
+
+
+def test_recording_format_left_alone_when_not_ours_to_change():
+    from lecture_manager.acquisition.obs_capture import ObsWebsocketRecorder
+
+    for setup in (
+        lambda c: c.profile.update({("SimpleOutput", "RecFormat2"): "mp4"}),            # 이미 MP4
+        lambda c: c.profile.update({("SimpleOutput", "RecFormat2"): "fragmented_mp4"}),
+        lambda c: setattr(c, "version", "30.1.2"),                                     # 하이브리드 MP4 미지원
+        lambda c: c.profile.update({("Output", "Mode"): "Advanced", ("AdvOut", "RecType"): "FFmpeg",
+                                    ("AdvOut", "RecFormat2"): "mkv"}),                 # 사용자 지정 FFmpeg 출력
+    ):
+        c = FakeObsClient()
+        setup(c)
+        before = dict(c.profile)
+        rec = ObsWebsocketRecorder()
+        rec._client = c
+        assert rec.ensure_mp4_recording() is None
+        assert c.profile == before
+
+
+def test_scene_setup_survives_format_request_failure():
+    from lecture_manager.acquisition.obs_capture import RECORDING_SCENE
+
+    c = FakeObsClient()
+
+    def refuse(*a):
+        raise RuntimeError("request failed")
+
+    c.get_profile_parameter = refuse
+    done = make_rec(c).setup_recording_scene()
+    assert c.current == RECORDING_SCENE and not any("MP4" in line for line in done)
+
+
+def write_media(path, brand):
+    path.write_bytes(b"\x00\x00\x00\x14ftyp" + brand + b"\x00" * 20)
+    return path
+
+
+def test_mov_content_saved_as_mp4_is_renamed_to_mov(tmp_path):
+    from lecture_manager.acquisition.obs_capture import _match_container_extension
+
+    src = write_media(tmp_path / "rec.mp4", b"qt  ")
+    fixed = _match_container_extension(src)
+    assert fixed == tmp_path / "rec.mov" and fixed.exists() and not src.exists()
+
+
+def test_real_mp4_and_other_files_keep_their_names(tmp_path):
+    from lecture_manager.acquisition.obs_capture import _match_container_extension
+
+    mp4 = write_media(tmp_path / "a.mp4", b"iso4")
+    assert _match_container_extension(mp4) == mp4
+    mov = write_media(tmp_path / "b.mov", b"qt  ")
+    assert _match_container_extension(mov) == mov
+    missing = tmp_path / "remote.mp4"  # 다른 PC 의 OBS 가 만든 파일
+    assert _match_container_extension(missing) == missing
+    clash = write_media(tmp_path / "c.mp4", b"qt  ")
+    (tmp_path / "c.mov").write_bytes(b"other")  # 같은 이름의 .mov 는 덮어쓰지 않음
+    assert _match_container_extension(clash) == clash and (tmp_path / "c.mov").read_bytes() == b"other"
+
+
+def test_stop_recording_returns_corrected_path(tmp_path):
+    c = FakeObsClient()
+    out = write_media(tmp_path / "2026-12-19 14-57-33.mp4", b"qt  ")
+    c.stop_record = lambda: c.NS(output_path=str(out))
+    c.get_record_status = lambda: c.NS(output_active=False, output_paused=False)
+    assert make_rec(c).stop_recording() == tmp_path / "2026-12-19 14-57-33.mov"
+
