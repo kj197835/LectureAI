@@ -15,8 +15,24 @@ from lecture_manager.storage.paths import safe_filename
 def test_default_root_is_absolute_and_os_appropriate():
     root = platform_utils.default_root()
     assert root.is_absolute() and root.name == "AI_Lecture_Manager"
-    if sys.platform != "win32":
+    if sys.platform == "darwin":
+        assert root.parent in (Path.home() / "Desktop", Path.home())
+    elif sys.platform != "win32":
         assert root.parent == Path.home()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS 기본 위치")
+def test_macos_default_root_is_on_desktop(tmp_path):
+    root = platform_utils.default_root(tmp_path)
+    assert root == tmp_path / "Desktop" / "AI_Lecture_Manager"
+    settings = AppSettings.load(root)
+    assert settings.settings_dir == root / "settings" and settings.projects_dir == root / "projects"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS 기본 위치")
+def test_macos_keeps_existing_home_folder_data(tmp_path):
+    (tmp_path / "AI_Lecture_Manager" / "settings").mkdir(parents=True)
+    assert platform_utils.default_root(tmp_path) == tmp_path / "AI_Lecture_Manager"
 
 
 def test_settings_roundtrip(tmp_path):

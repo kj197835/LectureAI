@@ -64,7 +64,9 @@ python -m lecture_manager.batch_cli resume
 
 데이터 위치 (환경변수 `LECTURE_MANAGER_ROOT`로 변경):
 - Windows: `D:\AI_Lecture_Manager` (D: 드라이브가 없으면 `%USERPROFILE%\AI_Lecture_Manager`)
-- macOS: `~/AI_Lecture_Manager`
+- macOS: `~/Desktop/AI_Lecture_Manager` (데스크탑). 이전 버전의 `~/AI_Lecture_Manager`에 데이터가 있으면 그곳을 계속 씁니다.
+  - 처음 실행할 때 macOS가 데스크탑 폴더 접근 허용을 물으면 **허용**을 누르세요.
+  - iCloud의 '데스크탑 및 문서 폴더' 동기화를 켜 두었다면 영상과 DB도 iCloud에 올라갑니다. 원하지 않으면 `LECTURE_MANAGER_ROOT`로 다른 위치를 지정하세요.
 
 ### 실행파일 만들기
 ```

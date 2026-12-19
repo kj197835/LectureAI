@@ -59,7 +59,7 @@ Windows 10/11 및 macOS 13 이상에서 온라인 강의 영상의 수집, 저�
 
 ## 5. 권장 저장 구조
 ```text
-D:\AI_Lecture_Manager\        (Windows 기본값. D: 없으면 %USERPROFILE%\AI_Lecture_Manager, macOS는 ~/AI_Lecture_Manager)
+D:\AI_Lecture_Manager\        (Windows 기본값. D: 없으면 %USERPROFILE%\AI_Lecture_Manager, macOS는 ~/Desktop/AI_Lecture_Manager)
   projects\
     <course_name>\
       <lecture_id>_<lecture_title>\

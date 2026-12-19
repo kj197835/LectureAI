@@ -28,12 +28,23 @@ _EXTRA_BIN_DIRS = {
 }
 
 
-def default_root() -> Path:
-    """Windows: D: 드라이브가 있으면 D:\\AI_Lecture_Manager (요구사항서 5장), 없으면 홈 폴더.
-    macOS/Linux: ~/AI_Lecture_Manager."""
+def default_root(home: Path | None = None) -> Path:
+    """앱 데이터(설정·DB·로그)와 기본 영상 저장 폴더가 들어가는 위치.
+
+    Windows: D: 드라이브가 있으면 D:\\AI_Lecture_Manager (요구사항서 5장), 없으면 홈 폴더.
+    macOS: ~/Desktop/AI_Lecture_Manager (Finder 에서 바로 찾을 수 있게).
+           이전 버전의 기본 위치(~/AI_Lecture_Manager)에 데이터가 있으면 그곳을 계속 쓴다.
+    Linux: ~/AI_Lecture_Manager.
+    """
+    home = Path(home) if home else Path.home()
     if IS_WINDOWS and Path("D:/").exists():
         return Path(r"D:\AI_Lecture_Manager")
-    return Path.home() / "AI_Lecture_Manager"
+    legacy = home / "AI_Lecture_Manager"
+    if IS_MAC:
+        if (legacy / "settings").is_dir():
+            return legacy
+        return home / "Desktop" / "AI_Lecture_Manager"
+    return legacy
 
 
 def find_executable(name: str) -> str | None:
