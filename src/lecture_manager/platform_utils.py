@@ -91,6 +91,19 @@ def main_display_uuid() -> str | None:
 
     OBS 의 macOS 화면 캡처도 CGDisplayCreateUUIDFromDisplayID → CFUUIDCreateString 으로 같은 값을 만든다.
     """
+    uuids = _display_uuids(main_only=True)
+    return uuids[0] if uuids else None
+
+
+def active_display_uuids() -> list[str] | None:
+    """macOS 에서 지금 켜져 있는 모니터들의 UUID. 다른 OS 나 실패 시 None.
+
+    모니터 없는 Mac 은 원격 화면 공유를 연결하거나 끊을 때 가상 모니터를 새로 만들 수 있다.
+    """
+    return _display_uuids(main_only=False)
+
+
+def _display_uuids(main_only: bool) -> list[str] | None:
     if not IS_MAC:
         return None
     try:
@@ -107,25 +120,40 @@ def main_display_uuid() -> str | None:
         if create_uuid is None:
             return None
         cg.CGMainDisplayID.restype = ctypes.c_uint32
+        cg.CGGetActiveDisplayList.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p]
+        cg.CGGetActiveDisplayList.restype = ctypes.c_int32
         create_uuid.argtypes, create_uuid.restype = [ctypes.c_uint32], ctypes.c_void_p
         cf.CFUUIDCreateString.argtypes, cf.CFUUIDCreateString.restype = [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_void_p
         cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
         cf.CFStringGetCString.restype = ctypes.c_bool
         cf.CFRelease.argtypes = [ctypes.c_void_p]
-        uuid = create_uuid(cg.CGMainDisplayID())
-        if not uuid:
-            return None
-        text = cf.CFUUIDCreateString(None, uuid)
-        try:
-            buf = ctypes.create_string_buffer(64)
-            ok = cf.CFStringGetCString(text, buf, len(buf), 0x08000100)  # kCFStringEncodingUTF8
-            return buf.value.decode() if ok and buf.value else None
-        finally:
-            if text:
-                cf.CFRelease(text)
-            cf.CFRelease(uuid)
+
+        if main_only:
+            ids = [cg.CGMainDisplayID()]
+        else:
+            buf_ids, count = (ctypes.c_uint32 * 32)(), ctypes.c_uint32(0)
+            if cg.CGGetActiveDisplayList(32, buf_ids, ctypes.byref(count)) != 0:
+                return None
+            ids = list(buf_ids[:count.value])
+
+        out = []
+        for display_id in ids:
+            uuid = create_uuid(display_id)
+            if not uuid:
+                continue
+            text = cf.CFUUIDCreateString(None, uuid)
+            try:
+                buf = ctypes.create_string_buffer(64)
+                ok = cf.CFStringGetCString(text, buf, len(buf), 0x08000100)  # kCFStringEncodingUTF8
+                if ok and buf.value:
+                    out.append(buf.value.decode())
+            finally:
+                if text:
+                    cf.CFRelease(text)
+                cf.CFRelease(uuid)
+        return out
     except Exception as e:
-        log.warning("주 모니터 UUID 를 읽지 못했습니다: %s", type(e).__name__)
+        log.warning("모니터 UUID 를 읽지 못했습니다: %s", type(e).__name__)
         return None
 
 

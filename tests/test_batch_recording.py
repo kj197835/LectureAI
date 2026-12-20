@@ -271,3 +271,73 @@ def test_interrupted_job_is_recovered(env):
                                   downloader_factory=FakeDownloader)
     runner.run()
     assert db.get_job(job.id).status == JobStatus.COMPLETED
+
+
+# ---- OBS 화면·소리 캡처가 멈춘 경우 (원격 화면 공유를 끊은 Mac 등) -----------------------
+class CaptureRecorder(FakeRecorder):
+    """ensure_capture / capture_problems 를 흉내 내는 녹화기."""
+
+    def __init__(self, out_dir, ensure=None, problems=None):
+        super().__init__(out_dir)
+        self.ensure, self.problems = ensure or [], list(problems or [])
+        self.ensure_calls = 0
+
+    def ensure_capture(self):
+        self.ensure_calls += 1
+        result = self.ensure.pop(0) if self.ensure else []
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def capture_problems(self):
+        return self.problems.pop(0) if self.problems else []
+
+
+def test_dead_capture_pauses_queue_before_recording_black_video(env):
+    from lecture_manager.acquisition.obs_capture import ObsCaptureLost
+
+    settings, db, project, obs_out = env
+    recorder = CaptureRecorder(obs_out, ensure=[ObsCaptureLost("OBS의 'LectureAI 화면' 캡처가 멈춰 있어 녹화하지 않았습니다")])
+    messages = []
+    attention = threading.Event()
+    runner, batch_id, _ = run(env, ["https://example.com/a", "https://example.com/b"], FakeBrowser(),
+                              callbacks=BatchCallbacks(on_attention=lambda m: (messages.append(m), attention.set())),
+                              recorder=recorder)
+    t = threading.Thread(target=runner.run)
+    t.start()
+    assert attention.wait(5)
+    assert runner.paused and recorder.starts == 0  # 검은 화면을 녹화하지 않음
+    assert "캡처가 멈춰" in messages[0]
+    assert statuses(db, batch_id) == [JobStatus.PENDING, JobStatus.PENDING]
+    runner.resume()  # 사용자가 OBS 를 다시 켠 뒤 재개
+    t.join(5)
+    assert not t.is_alive()
+    assert statuses(db, batch_id) == [JobStatus.COMPLETED, JobStatus.COMPLETED]
+
+
+def test_recovered_capture_is_logged_and_recording_goes_on(env):
+    settings, db, project, obs_out = env
+    recorder = CaptureRecorder(obs_out, ensure=[["OBS 'LectureAI 화면' 캡처가 멈춰 있어 다시 연결했습니다"]])
+    logs = []
+    runner, batch_id, _ = run(env, ["https://example.com/a"], FakeBrowser(), recorder=recorder,
+                              callbacks=BatchCallbacks(on_log=logs.append))
+    runner.run()
+    assert statuses(db, batch_id) == [JobStatus.COMPLETED]
+    assert any("다시 연결했습니다" in m for m in logs)
+
+
+def test_capture_lost_mid_recording_rerecords_lecture(env, monkeypatch):
+    from lecture_manager.queue import batch_recording as B
+
+    monkeypatch.setattr(B, "CAPTURE_CHECK_SECONDS", 0.0)
+    settings, db, project, obs_out = env
+    recorder = CaptureRecorder(obs_out, problems=[[], ["LectureAI 화면"]])  # 첫 녹화 도중 화면이 끊김
+    logs = []
+    runner, batch_id, _ = run(env, ["https://example.com/a"], FakeBrowser(), recorder=recorder,
+                              callbacks=BatchCallbacks(on_log=logs.append))
+    runner._sleep = lambda s: None
+    runner.run()
+    [job] = db.batch_jobs(batch_id)
+    assert job.status == JobStatus.COMPLETED and job.attempts == 2
+    assert recorder.starts == 2 and recorder.ensure_calls == 2 and not recorder.active
+    assert any("캡처가 끊겼습니다" in m for m in logs)

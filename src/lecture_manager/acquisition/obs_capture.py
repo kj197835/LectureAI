@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Protocol
 
-from lecture_manager.platform_utils import main_display_uuid
+from lecture_manager.platform_utils import active_display_uuids, main_display_uuid
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +32,30 @@ MP4_FORMATS = {"mp4", "hybrid_mp4", "fragmented_mp4"}
 _HYBRID_MP4_SINCE = (30, 2)
 DESKTOP_AUDIO_KINDS = ("wasapi_output_capture", "sck_audio_capture", "coreaudio_output_capture",
                        "pulse_output_capture")
+# macOS 화면·소리 캡처(ScreenCaptureKit). 모니터 구성이 바뀌면(예: 모니터 없는 Mac 에서 원격 화면 공유를 끊음) 멈추고,
+# OBS 는 다시 붙지 않아 녹화 시간만 흐르고 검은 화면·무음이 저장된다. OBS 의 '캡처 다시 시작' 버튼으로도 살아나지 않고
+# 소스를 새로 만들어야 살아난다 (OBS 33.0.3 실측).
+SCK_KINDS = ("screen_capture", "sck_audio_capture")
+REACTIVATE_BUTTON = "reactivate_capture"  # 캡처가 멈췄을 때만 눌리는 버튼 → 멈췄는지 확인하는 데 쓴다
+RESTORABLE_SOURCES = (SCREEN_SOURCE, AUDIO_SOURCE)  # 이 앱이 만든 소스만 지우고 새로 만든다
+CAPTURE_SETTLE_SECONDS = 2.0  # 방금 만든 소스가 첫 화면을 받을 때까지 기다리는 시간
+CAPTURE_WAIT_SECONDS = 5.0    # 새로 만든 소스가 살아나기를 기다리는 시간
+_TRANSFORM_KEYS = ("positionX", "positionY", "rotation", "scaleX", "scaleY", "alignment", "boundsType",
+                   "boundsAlignment", "boundsWidth", "boundsHeight", "cropLeft", "cropRight", "cropTop", "cropBottom")
+
+
+class _HideExpectedObsErrors(logging.Filter):
+    """캡처를 확인·복구할 때 예상되는 obs-websocket 거절(버튼 비활성 = 정상, 지운 소스가 아직 남아 있음)을
+    obsws-python 이 ERROR 로 남기지 않게 한다."""
+
+    _EXPECTED = ("PressInputPropertiesButton", "A source already exists by that input name")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        return not any(text in message for text in self._EXPECTED)
+
+
+logging.getLogger("obsws_python.reqs.ReqClient").addFilter(_HideExpectedObsErrors())
 
 
 class ObsUnavailableError(Exception):
@@ -40,6 +64,10 @@ class ObsUnavailableError(Exception):
 
 class ObsStateUnknown(ObsUnavailableError):
     """녹화가 끝났는지 확인할 수 없어 다음 강의를 열면 안 된다."""
+
+
+class ObsCaptureLost(ObsUnavailableError):
+    """화면·소리 캡처가 멈췄고 다시 살리지 못함 → 녹화하면 검은 화면·무음이 된다. 사용자 조치가 필요."""
 
 
 class ObsNotInstalledError(ObsUnavailableError):
@@ -60,6 +88,9 @@ class ObsWebsocketRecorder:
         self.host, self.port, self.scene, self.timeout = host, port, scene, timeout
         self._password = password  # 로그/예외 메시지에 절대 포함하지 않음
         self._client = None
+        # '캡처 다시 시작' 버튼으로 멈춘 것을 확인한 소스. 버튼을 누르면 OBS 가 다시 시작을 시도하며 '멈춤' 표시를 지우는데,
+        # 시도가 실패해도 지워져 다음 확인에서는 멀쩡해 보인다. 그래서 새로 만들 때까지 기억한다.
+        self._known_dead: set[str] = set()
 
     def connect(self) -> str:
         try:
@@ -76,6 +107,7 @@ class ObsWebsocketRecorder:
                 f"OBS({self.host}:{self.port})에 연결할 수 없습니다. "
                 f"설정 → 'OBS 연결 도우미'에서 확인하세요. ({type(e).__name__})"
             ) from None
+        self._known_dead.clear()
         info = f"OBS {v.obs_version} / obs-websocket {v.obs_web_socket_version}"
         log.info("OBS 연결: %s", info)
         return info
@@ -234,6 +266,123 @@ class ObsWebsocketRecorder:
             fitted.append(name)
         return fitted
 
+    # ---- 멈춘 캡처 살리기 -------------------------------------------------
+    def capture_problems(self, scene: str | None = None) -> list[str]:
+        """녹화 장면에서 멈춘 macOS 화면·소리 캡처 소스 이름 목록 (멈춘 것이 없으면 빈 목록).
+
+        화면: OBS 가 받은 화면 크기가 0 이면 화면을 받지 못하고 있는 것. 소리·화면: OBS 의 '캡처 다시 시작' 버튼이
+        눌리면 캡처가 멈춰 있던 것 (정상일 때는 버튼이 비활성이라 눌리지 않는다).
+        """
+        c = self._require()
+        scene = scene or self.scene or c.get_current_program_scene().current_program_scene_name
+        inputs = {i["inputName"]: i["inputKind"] for i in c.get_input_list().inputs}
+        dead = []
+        for item in c.get_scene_item_list(scene).scene_items:
+            name = item["sourceName"]
+            kind = inputs.get(name, "")
+            if kind not in SCK_KINDS or item.get("sceneItemEnabled") is False:
+                continue
+            if name in self._known_dead:
+                dead.append(name)
+                continue
+            if kind == "screen_capture":
+                t = c.get_scene_item_transform(scene, item["sceneItemId"]).scene_item_transform
+                if not t.get("sourceWidth"):
+                    dead.append(name)
+                    continue
+            if self._capture_failed(c, name):
+                self._known_dead.add(name)
+                dead.append(name)
+        return dead
+
+    @staticmethod
+    def _capture_failed(c, name: str) -> bool:
+        try:
+            c.press_input_properties_button(name, REACTIVATE_BUTTON)
+        except Exception:  # 버튼 비활성(=정상) 이거나 이 OBS 에 버튼이 없음
+            return False
+        return True
+
+    def ensure_capture(self) -> list[str]:
+        """녹화 직전에 화면·소리 캡처가 살아 있는지 확인하고, 멈췄으면 소스를 새로 만들어 살린다.
+
+        한 일을 문장 목록으로 돌려준다. 살리지 못하면 ObsCaptureLost (그대로 녹화하면 검은 화면·무음이 된다).
+        """
+        c = self._require()
+        scene = self.scene or c.get_current_program_scene().current_program_scene_name
+        dead = self.capture_problems(scene)
+        if dead:  # 방금 만든 소스는 첫 화면을 받기까지 잠깐 크기가 0 이다
+            dead = self._wait_capture(scene, dead, CAPTURE_SETTLE_SECONDS)
+        if not dead:
+            return []
+        log.warning("OBS 캡처가 멈춰 있습니다: %s", ", ".join(dead))
+        still = self.restore_capture(dead, scene)
+        if still:
+            self._known_dead.clear()  # 사용자가 OBS 를 다시 켠 뒤 '재개'하면 처음부터 다시 확인한다
+            raise ObsCaptureLost(
+                f"OBS의 '{', '.join(still)}' 캡처가 멈춰 있어 녹화하지 않았습니다 (검은 화면·무음 방지). "
+                "OBS를 껐다 켠 뒤 '재개'를 누르세요.")
+        return [f"OBS '{name}' 캡처가 멈춰 있어 다시 연결했습니다" for name in dead]
+
+    def restore_capture(self, names: list[str], scene: str | None = None) -> list[str]:
+        """멈춘 캡처 소스를 같은 설정·위치로 새로 만든다. 그래도 살아나지 않은 소스 이름 목록을 돌려준다.
+
+        이 앱이 만든 소스(RESTORABLE_SOURCES)만 새로 만든다. 사용자가 직접 만든 소스는 필터 등이 사라지지 않게 그대로 둔다.
+        """
+        c = self._require()
+        scene = scene or self.scene or c.get_current_program_scene().current_program_scene_name
+        items = {i["sourceName"]: i for i in c.get_scene_item_list(scene).scene_items}
+        inputs = {i["inputName"]: i["inputKind"] for i in c.get_input_list().inputs}
+        for name in names:
+            if name not in RESTORABLE_SOURCES or name not in items or name not in inputs:
+                continue
+            kind, item = inputs[name], items[name]
+            settings = dict(c.get_input_settings(name).input_settings)
+            if kind == "screen_capture":
+                self._point_at_live_display(name, settings)
+            transform = c.get_scene_item_transform(scene, item["sceneItemId"]).scene_item_transform
+            c.remove_input(name)
+            self._known_dead.discard(name)
+            new_id = self._create_again(c, scene, name, kind, settings, item.get("sceneItemEnabled", True))
+            try:
+                c.set_scene_item_transform(scene, new_id, _settable_transform(transform))
+                if item.get("sceneItemIndex") is not None:
+                    c.set_scene_item_index(scene, new_id, item["sceneItemIndex"])
+            except Exception as e:  # 위치를 되돌리지 못해도 캡처는 살아 있다. 캔버스 맞춤은 녹화 시작 때 다시 한다.
+                log.warning("OBS '%s' 위치 복원 실패: %s", name, type(e).__name__)
+            log.info("OBS '%s' 소스를 새로 만들었습니다", name)
+        return self._wait_capture(scene, list(names), CAPTURE_WAIT_SECONDS)
+
+    def _point_at_live_display(self, name: str, settings: dict) -> None:
+        """지정된 모니터가 사라졌으면(예: 원격 화면 공유의 가상 모니터) 지금의 주 모니터로 바꾼다."""
+        if self.host.strip().lower() not in _LOCAL_HOSTS:
+            return
+        live = active_display_uuids()
+        if not live or settings.get("display_uuid") in live:
+            return
+        main = main_display_uuid() or live[0]
+        log.info("OBS '%s' 의 모니터가 사라져 주 모니터(%s)로 바꿉니다", name, main)
+        settings["display_uuid"] = main
+
+    @staticmethod
+    def _create_again(c, scene: str, name: str, kind: str, settings: dict, enabled: bool) -> int:
+        deadline = time.monotonic() + 3
+        while True:  # 지운 소스가 OBS 안에서 완전히 사라지기 전에는 같은 이름으로 만들 수 없다
+            try:
+                return c.create_input(scene, name, kind, settings, enabled).scene_item_id
+            except Exception:
+                if time.monotonic() >= deadline:
+                    raise ObsCaptureLost(f"OBS '{name}' 소스를 다시 만들지 못했습니다. OBS를 껐다 켠 뒤 '재개'를 누르세요.") from None
+                time.sleep(0.2)
+
+    def _wait_capture(self, scene: str, names: list[str], seconds: float) -> list[str]:
+        deadline = time.monotonic() + seconds
+        while True:
+            still = [n for n in self.capture_problems(scene) if n in names]
+            if not still or time.monotonic() >= deadline:
+                return still
+            time.sleep(0.25)
+
     @staticmethod
     def _add_source(c, scene: str, name: str, kind: str, inputs: dict[str, str]) -> None:
         if name in inputs:  # 이전에 만든 소스가 있으면 이 장면에 다시 붙인다
@@ -307,6 +456,18 @@ class ObsWebsocketRecorder:
             except Exception:
                 pass
             self._client = None
+
+
+def _settable_transform(t: dict) -> dict:
+    """GetSceneItemTransform 결과에서 SetSceneItemTransform 이 받는 값만 (크기 0 인 경계·배율은 OBS 가 거부)."""
+    out = {k: t[k] for k in _TRANSFORM_KEYS if k in t}
+    for k in ("boundsWidth", "boundsHeight"):
+        if out.get(k, 1) < 1:
+            out.pop(k)
+    for k in ("scaleX", "scaleY"):
+        if not out.get(k, 1):
+            out.pop(k)
+    return out
 
 
 def _version_tuple(version: str) -> tuple[int, ...]:

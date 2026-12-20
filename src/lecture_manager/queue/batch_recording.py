@@ -32,7 +32,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from lecture_manager.acquisition.obs_capture import ObsNotInstalledError, ObsStateUnknown, ObsUnavailableError, Recorder
+from lecture_manager.acquisition.obs_capture import (
+    ObsCaptureLost, ObsNotInstalledError, ObsStateUnknown, ObsUnavailableError, Recorder,
+)
 from lecture_manager.acquisition.public_download import (
     DownloadCancelledByUser, Downloader, DownloadProbeError, YtDlpDownloader,
 )
@@ -47,6 +49,9 @@ from lecture_manager.storage.paths import (
 )
 
 log = logging.getLogger(__name__)
+
+# 녹화 중 OBS 화면·소리 캡처가 멈췄는지 확인하는 간격(초). 멈추면 검은 화면·무음이 녹화되므로 강의를 다시 녹화한다.
+CAPTURE_CHECK_SECONDS = 10.0
 
 
 class _Skip(Exception):
@@ -125,6 +130,8 @@ class BatchRecordingRunner:
         self._wake = threading.Event()
         self._recording = False
         self._recording_events: dict[int, list[dict]] = {}
+        self._next_status_check = 0.0
+        self._next_capture_check = 0.0
 
     # ---- controls (다른 스레드에서 호출) ----------------------------
     def request_pause(self) -> None:
@@ -484,6 +491,7 @@ class BatchRecordingRunner:
                 prepare(opts.fullscreen)
             self._check_interrupt()
             self._update(job.id, message="OBS 녹화 시작 확인 중")
+            self._ensure_capture(tag)
             self.recorder.start_recording()
         except Exception:
             self._stop_playback()
@@ -494,6 +502,7 @@ class BatchRecordingRunner:
                    "stop_confirmed": False}
         self._recording_events.setdefault(job.id, []).append(attempt)
         self._next_status_check = 0.0
+        self._next_capture_check = time.monotonic() + CAPTURE_CHECK_SECONDS
         try:
             end_reason = self._play_and_wait(job, lecture, video, mode, tag)
             self._update(job.id, message="OBS 녹화 종료 확인 중")
@@ -509,6 +518,38 @@ class BatchRecordingRunner:
                 self._stop_playback()
         self._log(f"{tag}: 녹화 종료 ({end_reason})")
         return RecordingResult(end_reason, attempt["started_at"], attempt["ended_at"], raw)
+
+    def _ensure_capture(self, tag: str) -> None:
+        """녹화 직전에 OBS 화면·소리 캡처가 살아 있는지 확인한다. 살리지 못하면 대기열을 멈추고 사용자에게 알린다
+        (그대로 진행하면 남은 강의가 모두 검은 화면·무음으로 녹화된다)."""
+        ensure = getattr(self.recorder, "ensure_capture", None)
+        if ensure is None:
+            return
+        try:
+            notes = ensure()
+        except ObsCaptureLost as e:
+            raise _NeedsUser(str(e)) from None
+        except ObsUnavailableError:
+            raise
+        except Exception as e:  # 확인 자체가 안 되면 녹화는 그대로 진행
+            log.warning("OBS 캡처 상태 확인 실패: %s", type(e).__name__)
+            return
+        for note in notes:
+            self._log(f"{tag}: {note}")
+
+    def _check_capture(self) -> None:
+        now = time.monotonic()
+        watch = getattr(self.recorder, "capture_problems", None)
+        if watch is None or now < self._next_capture_check:
+            return
+        self._next_capture_check = now + CAPTURE_CHECK_SECONDS
+        try:
+            dead = watch()
+        except Exception as e:
+            log.warning("OBS 캡처 상태 확인 실패: %s", type(e).__name__)
+            return
+        if dead:
+            raise _Retryable(f"녹화 중 OBS '{', '.join(dead)}' 캡처가 끊겼습니다 (원격 연결 변경 등). 처음부터 다시 녹화합니다")
 
     def _verify_active(self, force=False):
         now = time.monotonic()
@@ -527,6 +568,7 @@ class BatchRecordingRunner:
             if not hasattr(self.browser, "hold_frame"):
                 self._stop_playback()
             raise ObsUnavailableError("OBS 녹화가 강의 도중 종료됐습니다. 출력 폴더와 저장 공간을 확인하세요.")
+        self._check_capture()
 
     def _stop_once(self) -> Path:
         # 종료 응답이 유실돼도 같은 요청을 다시 보내 다른 녹화를 끄지 않는다.
