@@ -332,7 +332,7 @@ class BatchRecordingRunner:
             method = AcquireMethod(job.adapter)
         except ValueError:  # v0.1 의 'obs_batch'
             method = AcquireMethod.RECORD
-        if method in (AcquireMethod.AUTO, AcquireMethod.DOWNLOAD):
+        if method != AcquireMethod.RECORD:
             result = self._try_download(job, lecture, method)
             if result is not None:
                 return result
@@ -342,7 +342,8 @@ class BatchRecordingRunner:
     def _try_download(self, job: Job, lecture: Lecture, method: AcquireMethod) -> Path | None:
         """다운로드 성공 시 최종 경로, 녹화로 전환해야 하면 None."""
         tag = f"[{job.position + 1}] {lecture.title or lecture.url}"
-        only = method == AcquireMethod.DOWNLOAD
+        audio = method == AcquireMethod.AUDIO
+        only = audio or method == AcquireMethod.DOWNLOAD
         self._update(job.id, message="공개 영상 확인 중")
         try:
             info = self.downloader.probe(lecture.url)
@@ -370,12 +371,13 @@ class BatchRecordingRunner:
 
         tmp = self.settings.settings_dir / "tmp" / f"job_{job.id}"
         shutil.rmtree(tmp, ignore_errors=True)
-        self._log(f"{tag}: 다운로드 시작 ({info.extractor})")
+        self._log(f"{tag}: {'오디오(MP3) ' if audio else ''}다운로드 시작 ({info.extractor})")
         self._update(job.id, message="다운로드 중")
         try:
             path = self.downloader.download(
                 lecture.url, tmp, on_progress=lambda v: self._progress(job, v),
-                should_stop=lambda: self._skip.is_set() or self._cancel.is_set())
+                should_stop=lambda: self._skip.is_set() or self._cancel.is_set(),
+                **({"audio_only": True} if audio else {}))
         except DownloadCancelledByUser:
             shutil.rmtree(tmp, ignore_errors=True)
             self._check_interrupt()
@@ -387,6 +389,8 @@ class BatchRecordingRunner:
                 return None
             if e.kind == DownloadProbeError.DRM:
                 raise _Skip("DRM 보호 영상입니다") from None
+            if e.kind == DownloadProbeError.TOOL_MISSING:
+                raise _Fatal(str(e)) from None
             raise _Retryable(f"다운로드 실패: {e}") from None
         self._log(f"{tag}: 다운로드 완료")
         self._update(job.id, message="파일 검증 중")

@@ -76,7 +76,9 @@ def metadata_path(video: Path) -> Path:
     old = video.parent.parent / "metadata" / "lecture.json"
     if video.parent.name == "source" and old.exists():
         return old
-    return video.parent / METADATA_DIR / f"{video.stem}.json"
+    # 같은 강의를 영상과 MP3 로 모두 받아도 서로의 정보 파일을 덮어쓰지 않게 한다.
+    name = video.name if video.suffix.lower() == ".mp3" else video.stem
+    return video.parent / METADATA_DIR / f"{name}.json"
 
 
 def hide_folder(path: Path) -> None:

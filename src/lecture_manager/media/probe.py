@@ -52,7 +52,11 @@ def probe_media(path: Path) -> MediaInfo:
         raise MediaValidationError(f"손상되었거나 읽을 수 없는 영상: {proc.stderr.strip()[:300]}")
     data = json.loads(proc.stdout or "{}")
     fmt = data.get("format", {})
-    if not any(s.get("codec_type") == "video" for s in data.get("streams", [])):
+    kinds = {s.get("codec_type") for s in data.get("streams", [])}
+    if path.suffix.lower() == ".mp3":
+        if "audio" not in kinds:
+            raise MediaValidationError("오디오 스트림이 없습니다")
+    elif "video" not in kinds:
         raise MediaValidationError("비디오 스트림이 없습니다")
     duration = float(fmt["duration"]) if fmt.get("duration") else None
     return MediaInfo(size=size, duration=duration, format=fmt.get("format_name"), probed=True)

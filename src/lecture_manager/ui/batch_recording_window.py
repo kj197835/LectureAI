@@ -43,7 +43,8 @@ COLS = ["#", "URL", "제목", "예상 길이", "방식", "상태", "진행률", 
 # 다시 시작 대상: 완료되지 않았고 대기 중도 아닌 항목
 INCOMPLETE_STATUSES = {JobStatus.FAILED, JobStatus.CANCELLED, JobStatus.SKIPPED, JobStatus.INTERRUPTED,
                        JobStatus.PAUSED}
-METHOD_KO = {"auto": "자동", "download": "다운로드", "record": "녹화", "obs_batch": "녹화"}
+METHOD_KO = {"auto": "자동", "download": "다운로드", "record": "녹화", "obs_batch": "녹화",
+             "audio": "MP3"}
 
 
 class _Bridge(QObject):
@@ -360,6 +361,8 @@ class BatchRecordingWindow(QMainWindow):
         for label, action in (("상세 보기", self._details),
                               ("위로", lambda: self._move(-1)), ("아래로", lambda: self._move(1)),
                               ("예상 길이 설정", self._set_duration), ("취소하고 다시 대기", self._retry),
+                              ("오디오만 받기 (MP3)", lambda: self._set_audio(True)),
+                              ("영상으로 받기", lambda: self._set_audio(False)),
                               ):
             menu.addAction(label, action)
         self.edit.setMenu(menu)
@@ -412,7 +415,7 @@ class BatchRecordingWindow(QMainWindow):
             bar.addWidget(button("새로고침", self._refresh))
             if table is self.library:
                 self.asset_folder = button("폴더 열기", lambda: self._open_asset(folder=True))
-                self.asset_open = button("영상 열기", fn, "primary")
+                self.asset_open = button("파일 열기", fn, "primary")
                 bar.addWidget(self.asset_folder)
                 bar.addWidget(self.asset_open)
             else:
@@ -453,13 +456,16 @@ class BatchRecordingWindow(QMainWindow):
         selected = bool(rows)
         self.edit.setEnabled(selected)
         self.delete_button.setEnabled(selected)
-        details, up, down, duration, retry = self.edit.menu().actions()
+        details, up, down, duration, retry, audio, video = self.edit.menu().actions()
         details.setEnabled(len(rows) == 1)
         up.setEnabled(len(rows) == 1 and rows[0].row() > 0)
         down.setEnabled(len(rows) == 1 and rows[0].row() < self.table.rowCount() - 1)
         statuses = [self.table.item(r.row(), 5).data(Qt.UserRole) for r in rows]
         retry.setEnabled(any(s not in (JobStatus.COMPLETED, JobStatus.PENDING) for s in statuses))
         duration.setEnabled(JobStatus.RUNNING not in statuses)
+        is_mp3 = [self.table.item(r.row(), 4).text() == METHOD_KO["audio"] for r in rows]
+        audio.setEnabled(JobStatus.RUNNING not in statuses and not all(is_mp3))
+        video.setEnabled(JobStatus.RUNNING not in statuses and any(is_mp3))
 
     def _details(self):
         rows = self.table.selectionModel().selectedRows()
@@ -508,7 +514,8 @@ class BatchRecordingWindow(QMainWindow):
         for i, row in enumerate(rows):
             if library:
                 values = [row["project"], row["title"] or Path(row["path"]).name,
-                          "녹화" if row["source_type"] == "obs_recording" else "다운로드",
+                          "녹화" if row["source_type"] == "obs_recording" else
+                          "MP3" if row["path"].lower().endswith(".mp3") else "다운로드",
                           f"{row['size'] / 1048576:.1f} MB"]
             else:
                 values = [f"#{row['id']}", row["project"], f"{row['completed']} / {row['total']}"]
@@ -574,6 +581,9 @@ class BatchRecordingWindow(QMainWindow):
         self.urls.setPlaceholderText("https://example.com/1\nhttps://example.com/2 | 비트 매칭 | 20:30")
         form.addRow(QLabel("한 줄에 하나씩 입력하세요. 제목과 예상 길이는 생략할 수 있습니다."))
         form.addRow(self.urls)
+        self.audio_only = QCheckBox("오디오만 받기 (MP3)")
+        self.audio_only.setToolTip("공개된 주소에서 소리만 MP3 파일로 저장합니다. 녹화로 전환하지 않으며 FFmpeg 가 필요합니다.")
+        form.addRow(self.audio_only)
         bar = QHBoxLayout()
         bar.addWidget(button("텍스트 파일 불러오기", self._load_file))
         bar.addStretch()
@@ -589,8 +599,12 @@ class BatchRecordingWindow(QMainWindow):
 
     def _show_input(self):
         self.input_dialog.setWindowTitle(f"URL 추가  ·  {self.project_name}")
+        self._sync_audio_only()
         self.urls.setFocus()
         self.input_dialog.exec()
+
+    def _sync_audio_only(self):
+        self.audio_only.setChecked(self.method.currentData() == AcquireMethod.AUDIO.value)
 
     def _build_settings(self):
         self.settings_dialog = QDialog(self)
@@ -609,7 +623,9 @@ class BatchRecordingWindow(QMainWindow):
         self.method = QComboBox()
         self.method.addItem("자동 (공개 영상 다운로드 → 안 되면 녹화)", AcquireMethod.AUTO.value)
         self.method.addItem("다운로드만", AcquireMethod.DOWNLOAD.value)
+        self.method.addItem("오디오만 다운로드 (MP3)", AcquireMethod.AUDIO.value)
         self.method.addItem("녹화만", AcquireMethod.RECORD.value)
+        self.method.currentIndexChanged.connect(self._sync_audio_only)
         form = [("수집 방식", self.method), ("항목 간 대기", self.gap), ("녹화→재생", self.pre), ("재생 종료→녹화 종료", self.post),
                 ("최대 시도", self.attempts), ("종료 감지", self.end)]
         for label, widget in form:
@@ -641,10 +657,12 @@ class BatchRecordingWindow(QMainWindow):
             return
         if self.batch_id:
             opts = self._options()
+            saved = self.ctx.db.batch_options(self.batch_id).method
             self.ctx.db.save_batch_options(self.batch_id, opts)
-            for job in self._jobs():
-                if job.status in RUNNABLE_STATUSES:
-                    self.ctx.db.set_job_adapter(job.id, opts.method.value)
+            if opts.method != saved:  # 다른 설정만 바꿨으면 항목별 MP3 선택을 그대로 둔다
+                for job in self._jobs():
+                    if job.status in RUNNABLE_STATUSES:
+                        self.ctx.db.set_job_adapter(job.id, opts.method.value)
         self._reload()
 
     # ---- data -------------------------------------------------------
@@ -778,7 +796,8 @@ class BatchRecordingWindow(QMainWindow):
         existing = {self.ctx.db.get_lecture(j.lecture_id).url for j in self._jobs()}
         res = parse_url_list(text, existing, strict_duration=True)
         if res.items:
-            self.ctx.db.add_batch_items(self._ensure_batch(), res.items)
+            method = AcquireMethod.AUDIO.value if self.audio_only.isChecked() else self._video_method()
+            self.ctx.db.add_batch_items(self._ensure_batch(), res.items, adapter=method)
         lines = text.splitlines()
         self.urls.setPlainText("\n".join(lines[n - 1] for n in res.invalid_lines))
         if not res.errors and res.items:
@@ -840,6 +859,25 @@ class BatchRecordingWindow(QMainWindow):
                 self.runner.skip_current(requeue=True)
                 self._append_log(f"{job.position + 1:02}번 항목을 취소하고 다시 대기시킵니다")
             elif job.status != JobStatus.RUNNING:
+                self.ctx.db.reset_job(jid)
+        self._reload()
+
+    def _video_method(self) -> str:
+        """설정의 수집 방식. 설정이 '오디오만'이면 영상 항목에는 '자동'을 쓴다."""
+        method = self.method.currentData()
+        return AcquireMethod.AUTO.value if method == AcquireMethod.AUDIO.value else method
+
+    def _set_audio(self, audio: bool):
+        """선택 항목을 MP3 또는 영상으로 받게 바꾼다. 이미 끝난 항목은 바꾼 방식으로 다시 받도록 대기시킨다 (받은 파일은 남긴다)."""
+        for jid in self._selected_job_ids():
+            job = self.ctx.db.get_job(jid)
+            if (job.adapter == AcquireMethod.AUDIO.value) == audio:
+                continue
+            if job.status == JobStatus.RUNNING:
+                self._append_log(f"{job.position + 1:02}번 항목은 진행 중이라 바꾸지 않았습니다")
+                continue
+            self.ctx.db.set_job_adapter(jid, AcquireMethod.AUDIO.value if audio else self._video_method())
+            if job.status in TERMINAL_STATUSES:
                 self.ctx.db.reset_job(jid)
         self._reload()
 
@@ -1001,21 +1039,22 @@ class BatchRecordingWindow(QMainWindow):
             return
         jobs = self._jobs()
         opts = self._options()
+        # MP3 로 받을 항목은 녹화하지 않으므로 녹화 준비 확인에서 뺀다
+        video_jobs = [j for j in jobs if j.status in RUNNABLE_STATUSES and j.adapter != AcquireMethod.AUDIO.value]
         if opts.method == AcquireMethod.RECORD and opts.end_detection == EndDetection.DURATION:
-            missing = [j for j in jobs if j.status in RUNNABLE_STATUSES
-                       and not self.ctx.db.get_lecture(j.lecture_id).expected_duration]
+            missing = [j for j in video_jobs
+                       if not self.ctx.db.get_lecture(j.lecture_id).expected_duration]
             if missing:
                 self.table.selectRow(self._row_of(missing[0].id))
                 QMessageBox.information(self, "예상 길이 필요",
                                         f"{len(missing)}개 강의에 예상 길이가 없습니다.\n"
                                         "선택 항목에서 예상 길이를 설정하거나 설정에서 종료 감지를 자동으로 바꾸세요.")
                 return
-        if opts.method == AcquireMethod.RECORD and not self._obs_ready_or_skip():
+        if opts.method == AcquireMethod.RECORD and video_jobs and not self._obs_ready_or_skip():
             return
         self.ctx.db.save_batch_options(self.batch_id, opts)
-        for j in jobs:
-            if j.status in RUNNABLE_STATUSES:
-                self.ctx.db.set_job_adapter(j.id, opts.method.value)
+        for j in video_jobs:  # 항목별 MP3 선택은 그대로 둔다
+            self.ctx.db.set_job_adapter(j.id, self._video_method())
         self._reload()
         b = self.bridge
         cb = BatchCallbacks(on_job_update=b.job_updated.emit, on_log=b.log.emit,

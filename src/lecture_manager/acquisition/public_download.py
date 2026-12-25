@@ -25,6 +25,7 @@ class DownloadProbeError(Exception):
     DRM = "drm"                       # DRM → 다운로드·녹화 모두 하지 않음
     UNAVAILABLE = "unavailable"       # 삭제됨/지역 제한/라이브 등
     NETWORK = "network"               # 일시적 → 재시도
+    TOOL_MISSING = "tool_missing"     # FFmpeg 등 필요한 프로그램이 없음 → 설치 안내
 
     def __init__(self, kind: str, message: str):
         super().__init__(message)
@@ -59,7 +60,9 @@ class RemoteMediaInfo:
 class Downloader(Protocol):
     def probe(self, url: str) -> RemoteMediaInfo: ...
     def download(self, url: str, out_dir: Path, on_progress: Callable[[float], None],
-                 should_stop: Callable[[], bool]) -> Path: ...
+                 should_stop: Callable[[], bool], audio_only: bool = False) -> Path:
+        """audio_only 면 소리만 받아 MP3 로 저장한다."""
+        ...
 
 
 _AUTH_HINTS = ("sign in", "log in", "login", "members-only", "members only", "join this channel",
@@ -90,6 +93,9 @@ class _QuietLogger:
     def info(self, msg): pass
     def warning(self, msg): log.debug("yt-dlp: %s", msg)
     def error(self, msg): log.debug("yt-dlp: %s", msg)
+
+
+MP3_BITRATE = "192"  # kbps
 
 
 class YtDlpDownloader:
@@ -144,8 +150,11 @@ class YtDlpDownloader:
         )
 
     def download(self, url: str, out_dir: Path, on_progress: Callable[[float], None],
-                 should_stop: Callable[[], bool]) -> Path:
+                 should_stop: Callable[[], bool], audio_only: bool = False) -> Path:
         yt_dlp = self._import()
+        if audio_only and not (find_executable("ffmpeg") and find_executable("ffprobe")):
+            raise DownloadProbeError(DownloadProbeError.TOOL_MISSING,
+                                     "MP3 로 저장하려면 FFmpeg 가 필요합니다. FFmpeg 를 설치한 뒤 다시 시도하세요.")
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         h = self.max_height
@@ -177,6 +186,11 @@ class YtDlpDownloader:
                 "format_sort": [f"res:{h}", "vcodec:h264", "acodec:aac"],
                 "progress_hooks": [hook], "postprocessor_hooks": [post_hook],
                 "merge_output_format": "mp4" if has_ffmpeg else None, "overwrites": True}
+        if audio_only:
+            # 소리만 있는 포맷을 받고, 없으면(소리·영상이 한 파일) 받은 파일에서 소리만 꺼낸다. 원본이 MP3 면 그대로 둔다.
+            opts.update(format="ba/b", merge_output_format=None, format_sort=None, postprocessors=[
+                {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": MP3_BITRATE},
+                {"key": "FFmpegMetadata"}])
         try:
             with yt_dlp.YoutubeDL({k: v for k, v in opts.items() if v is not None}) as ydl:
                 info = ydl.extract_info(url, download=True)

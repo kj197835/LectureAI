@@ -119,10 +119,10 @@ class FakeDownloader:
             raise b
         return b
 
-    def download(self, url, out_dir, on_progress, should_stop):
+    def download(self, url, out_dir, on_progress, should_stop, audio_only=False):
         out_dir.mkdir(parents=True, exist_ok=True)
         on_progress(0.5)
-        p = out_dir / "download.mp4"
+        p = out_dir / ("download.mp3" if audio_only else "download.mp4")
         p.write_bytes(f"dl-{url}".encode())
         self.downloaded.append(url)
         return p

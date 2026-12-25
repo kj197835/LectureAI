@@ -252,7 +252,7 @@ class Database:
 
     def add_batch_items(self, batch_id: int, items: list[LectureInput], course: str = "",
                         adapter: str | None = None) -> list[Job]:
-        """adapter = 수집 방식(auto/download/record). 생략하면 배치 옵션의 method."""
+        """adapter = 수집 방식(auto/download/record/audio). 생략하면 배치 옵션의 method."""
         batch = self.get_batch(batch_id)
         adapter = adapter or self.batch_options(batch_id).method.value
         jobs = []

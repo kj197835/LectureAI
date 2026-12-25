@@ -61,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--course", default="")
     run.add_argument("--gap", type=float, default=5.0, help="항목 간 대기(초)")
     run.add_argument("--method", choices=[m.value for m in AcquireMethod], default="auto",
-                     help="auto=공개 영상 다운로드, 안 되면 녹화 / download / record")
+                     help="auto=공개 영상 다운로드, 안 되면 녹화 / download / record / audio=소리만 MP3 로 다운로드")
     run.add_argument("--end", choices=[e.value for e in EndDetection], default="auto")
     run.add_argument("--attempts", type=int, default=2)
     run.add_argument("--no-fullscreen", action="store_true")

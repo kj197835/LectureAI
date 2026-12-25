@@ -31,6 +31,7 @@ class AcquireMethod(StrEnum):
     AUTO = "auto"          # 공개 영상이면 다운로드, 인증 필요/다운로드 불가면 녹화로 전환
     DOWNLOAD = "download"  # 다운로드만
     RECORD = "record"      # 녹화만
+    AUDIO = "audio"        # 소리만 MP3 로 다운로드 (녹화로 전환하지 않음)
 
 
 @dataclass
