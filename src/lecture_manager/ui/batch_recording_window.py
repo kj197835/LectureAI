@@ -363,6 +363,7 @@ class BatchRecordingWindow(QMainWindow):
         for label, action in (("상세 보기", self._details),
                               ("위로", lambda: self._move(-1)), ("아래로", lambda: self._move(1)),
                               ("예상 길이 설정", self._set_duration), ("취소하고 다시 대기", self._retry),
+                              ("다시 받기", self._collect_again),
                               ("오디오만 받기 (MP3)", lambda: self._set_audio(True)),
                               ("영상으로 받기", lambda: self._set_audio(False)),
                               ):
@@ -378,6 +379,8 @@ class BatchRecordingWindow(QMainWindow):
         shortcut = QShortcut(QKeySequence.Delete, self.table, self._remove)
         shortcut.setContext(Qt.WidgetWithChildrenShortcut)
         self.table.itemActivated.connect(lambda *_: self._details())
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._table_menu)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(8, QHeaderView.Stretch)
         for c, width in enumerate((50, 160, 0, 98, 100, 124, 80, 60)):
@@ -458,16 +461,22 @@ class BatchRecordingWindow(QMainWindow):
         selected = bool(rows)
         self.edit.setEnabled(selected)
         self.delete_button.setEnabled(selected)
-        details, up, down, duration, retry, audio, video = self.edit.menu().actions()
+        details, up, down, duration, retry, again, audio, video = self.edit.menu().actions()
         details.setEnabled(len(rows) == 1)
         up.setEnabled(len(rows) == 1 and rows[0].row() > 0)
         down.setEnabled(len(rows) == 1 and rows[0].row() < self.table.rowCount() - 1)
         statuses = [self.table.item(r.row(), 5).data(Qt.UserRole) for r in rows]
         retry.setEnabled(any(s not in (JobStatus.COMPLETED, JobStatus.PENDING) for s in statuses))
+        again.setEnabled(any(s in TERMINAL_STATUSES for s in statuses))
         duration.setEnabled(JobStatus.RUNNING not in statuses)
         is_mp3 = [self.table.item(r.row(), 4).text() == METHOD_KO["audio"] for r in rows]
         audio.setEnabled(JobStatus.RUNNING not in statuses and not all(is_mp3))
         video.setEnabled(JobStatus.RUNNING not in statuses and any(is_mp3))
+
+    def _table_menu(self, pos):
+        """목록에서 오른쪽 클릭 → '선택 항목'과 같은 메뉴."""
+        if self.table.itemAt(pos) and self.edit.isEnabled():
+            self.edit.menu().popup(self.table.viewport().mapToGlobal(pos))
 
     def _details(self):
         rows = self.table.selectionModel().selectedRows()
@@ -806,7 +815,8 @@ class BatchRecordingWindow(QMainWindow):
         if not res.items and not res.errors and not res.duplicates:
             notes.append("한 줄에 하나씩 URL을 입력하세요.")
         if res.duplicates:
-            notes.append(f"중복 {len(res.duplicates)}개 제외")
+            notes.append(f"이미 목록에 있는 {len(res.duplicates)}개는 제외했습니다. "
+                         "다시 받으려면 목록에서 고른 뒤 '선택 항목 → 다시 받기'를 누르세요.")
         self._append_log(f"{len(res.items)}개 추가")
         self._reload()
         if notes:
@@ -861,6 +871,30 @@ class BatchRecordingWindow(QMainWindow):
             elif job.status != JobStatus.RUNNING:
                 self.ctx.db.reset_job(jid)
         self._reload()
+
+    def _collect_again(self):
+        """이미 끝난 항목(완료 포함)을 처음부터 다시 받는다. 받은 파일은 남기고 새 파일은 이름 뒤에 번호를 붙여 저장한다."""
+        jobs = [j for j in map(self.ctx.db.get_job, self._selected_job_ids()) if j.status in TERMINAL_STATUSES]
+        if not jobs:
+            return
+        chosen = {j.id for j in jobs}
+        waiting = sum(j.status in RUNNABLE_STATUSES and j.id not in chosen for j in self._jobs())
+        if self._running():
+            when = "지금 진행 중인 수집에 이어서 받습니다."
+        elif waiting:
+            when = f"바로 수집을 시작하며, 대기 중인 다른 {waiting}개 항목도 함께 받습니다."
+        else:
+            when = "바로 수집을 시작합니다."
+        if QMessageBox.question(
+                self, "다시 받기",
+                f"선택한 {len(jobs)}개 항목을 처음부터 다시 받을까요?\n{when}\n"
+                "(이미 받은 파일은 그대로 두고, 새 파일은 이름 뒤에 _2 처럼 번호를 붙여 저장합니다)") != QMessageBox.Yes:
+            return
+        for job in jobs:
+            self.ctx.db.reset_job(job.id)
+        self._append_log(f"{len(jobs)}개 항목을 다시 받습니다")
+        self._reload()
+        self._start()  # 수집 중이면 아무 일도 하지 않고, 실행 중인 대기열이 이어서 받는다
 
     def _video_method(self) -> str:
         """설정의 수집 방식. 설정이 '오디오만'이면 영상 항목에는 '자동'을 쓴다."""

@@ -4,11 +4,13 @@ import logging
 import threading
 import time
 from functools import partial
+from pathlib import Path
 
 import pytest
 
 from lecture_manager.acquisition.public_download import DownloadCancelledByUser
 from lecture_manager.domain.models import JobStatus
+from lecture_manager.storage.paths import metadata_path
 from test_public_download import FakeDownloader, YT, public
 
 YT2 = "https://www.youtube.com/watch?v=def"
@@ -151,3 +153,90 @@ def test_delete_running_item_cancels_it(window):
     assert wait_until(app, lambda: not w._running() and len(w._jobs()) == 1
                       and w._jobs()[0].status == JobStatus.COMPLETED)
     assert dl.downloaded == [YT2]
+
+
+def again_action(w):
+    return next(a for a in w.edit.menu().actions() if a.text() == "다시 받기")
+
+
+def done(w):
+    return all(j.status == JobStatus.COMPLETED for j in w._jobs()) and not w._running() and w.state == "stopped"
+
+
+def test_collect_finished_item_again_keeps_old_file(window):
+    app, ctx, make = window
+    dl = FakeDownloader({YT: public("A"), YT2: public("B")})
+    w = make(dl)
+    w.table.selectRow(0)
+    assert not again_action(w).isEnabled()  # 아직 받지 않은 항목
+    w.btn_start.click()
+    assert wait_until(app, lambda: done(w))
+    assert not w.btn_start.isEnabled()
+    w.table.selectRow(0)
+    assert again_action(w).isEnabled()
+    [old] = ctx.db.assets_for_lecture(w._jobs()[0].lecture_id)
+    before = Path(old.path).stat().st_mtime_ns
+    again_action(w).trigger()
+    assert w._jobs()[0].status != JobStatus.COMPLETED or len(dl.downloaded) == 3
+    assert wait_until(app, lambda: len(dl.downloaded) == 3 and done(w))
+    assert dl.downloaded == [YT, YT2, YT]  # 고른 항목만 다시 받는다
+    paths = [Path(a.path) for a in ctx.db.assets_for_lecture(w._jobs()[0].lecture_id)]
+    assert [p.name for p in paths] == ["001_A.mp4", "001_A_2.mp4"] and all(p.is_file() for p in paths)
+    assert paths[0].stat().st_mtime_ns == before
+    assert all(metadata_path(p).is_file() for p in paths)
+
+
+def test_collect_again_can_be_declined(window, monkeypatch):
+    app, ctx, make = window
+    from PySide6.QtWidgets import QMessageBox
+    dl = FakeDownloader({YT: public("A"), YT2: public("B")})
+    w = make(dl)
+    ctx.db.update_job(w._jobs()[0].id, status=JobStatus.COMPLETED)
+    w._reload()
+    w.table.selectRow(0)
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a, **k: asked.append(a[2]) or QMessageBox.No))
+    again_action(w).trigger()
+    assert "대기 중인 다른 1개" in asked[0]  # 함께 시작되는 항목을 미리 알려 준다
+    assert w._jobs()[0].status == JobStatus.COMPLETED and not w._running() and not dl.downloaded
+
+
+def test_collect_again_while_running_joins_queue(window):
+    app, ctx, make = window
+    dl = SlowFirstDownloader({YT: public("A"), YT2: public("B")})
+    w = make(dl)
+    ctx.db.update_job(w._jobs()[1].id, status=JobStatus.COMPLETED)
+    w._reload()
+    w.btn_start.click()
+    assert dl.blocked.wait(5)
+    app.processEvents()
+    thread = w.thread
+    w.table.selectAll()
+    again_action(w).trigger()
+    assert [j.status for j in w._jobs()] == [JobStatus.RUNNING, JobStatus.PENDING]  # 진행 중인 항목은 건드리지 않는다
+    assert w.thread is thread
+    w.btn_skip.click()
+    assert wait_until(app, lambda: not w._running())
+    assert dl.downloaded == [YT2]
+
+
+def test_duplicate_url_explains_how_to_collect_again(window, monkeypatch):
+    app, ctx, make = window
+    from PySide6.QtWidgets import QMessageBox
+    w = make(FakeDownloader({YT: public("A"), YT2: public("B")}))
+    shown = []
+    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: shown.append(a[2])))
+    w._add_urls(YT)
+    assert len(w._jobs()) == 2 and "다시 받기" in shown[0]
+
+
+def test_right_click_opens_item_menu(window):
+    app, ctx, make = window
+    w = make(FakeDownloader({YT: public("A"), YT2: public("B")}))
+    w.show()
+    w.table.selectRow(0)
+    app.processEvents()
+    pos = w.table.visualItemRect(w.table.item(0, 2)).center()
+    w.table.customContextMenuRequested.emit(pos)
+    assert w.edit.menu().isVisible()
+    w.edit.menu().close()
