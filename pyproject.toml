@@ -30,7 +30,7 @@ version = {attr = "lecture_manager.__version__"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-"lecture_manager.ui" = ["sunset.png", "lectureai.png", "lectureai.ico", "lectureai.icns"]
+"lecture_manager.ui" = ["*.png", "lectureai.ico", "lectureai.icns"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

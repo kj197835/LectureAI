@@ -32,7 +32,9 @@ from lecture_manager.storage.db import domain_of
 from lecture_manager.storage.paths import project_dir
 
 from lecture_manager.ui.obs_setup_dialog import ObsSetupDialog
-from lecture_manager.ui.sunset import STYLE, SunsetBanner, application_icon, button
+from lecture_manager.ui.sunset import (
+    ROW_BG, ROW_RUNNING_BG, STATUS_COLORS, STATUS_DEFAULT, STYLE, SunsetBanner, application_icon, button,
+)
 
 STATUS_KO = {
     JobStatus.PENDING: "대기", JobStatus.RUNNING: "진행 중", JobStatus.PAUSED: "일시정지",
@@ -356,7 +358,7 @@ class BatchRecordingWindow(QMainWindow):
         self.delete_button = button("삭제", self._remove)
         self.delete_button.setToolTip("선택한 강의를 목록에서 지웁니다 (Delete 키). 받은 영상은 보관함에 남습니다.")
         tools.addWidget(self.delete_button)
-        self.edit = QPushButton("선택 항목")
+        self.edit = QPushButton("선택 항목", objectName="menu")
         menu = QMenu(self.edit)
         for label, action in (("상세 보기", self._details),
                               ("위로", lambda: self._move(-1)), ("아래로", lambda: self._move(1)),
@@ -378,7 +380,7 @@ class BatchRecordingWindow(QMainWindow):
         self.table.itemActivated.connect(lambda *_: self._details())
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(8, QHeaderView.Stretch)
-        for c, width in enumerate((50, 160, 0, 98, 100, 100, 80, 60)):
+        for c, width in enumerate((50, 160, 0, 98, 100, 124, 80, 60)):
             if width:
                 self.table.setColumnWidth(c, width)
         queue.addWidget(self.table, 1)
@@ -727,13 +729,11 @@ class BatchRecordingWindow(QMainWindow):
         self.table.setItem(row, 7, QTableWidgetItem(str(job.attempts)))
         self.table.setItem(row, 8, QTableWidgetItem(job.message or job.error or ""))
 
-        color = {JobStatus.RUNNING: "#c4472d", JobStatus.COMPLETED: "#247450",
-                 JobStatus.FAILED: "#bd3030"}.get(job.status, "#695e72")
-        self.table.item(row, 5).setForeground(QColor(color))
+        self.table.item(row, 5).setForeground(QColor(STATUS_COLORS.get(job.status.value, STATUS_DEFAULT)))
         for col in range(len(COLS)):
             cell = self.table.item(row, col)
             cell.setToolTip(cell.text())
-            cell.setBackground(QColor("#ffdfc8" if job.status == JobStatus.RUNNING else "#fff9f1"))
+            cell.setBackground(QColor(ROW_RUNNING_BG if job.status == JobStatus.RUNNING else ROW_BG))
             if col in (0, 3, 4, 5, 6):
                 cell.setTextAlignment(Qt.AlignCenter)
             font = cell.font()

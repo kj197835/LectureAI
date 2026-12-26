@@ -18,8 +18,8 @@ from lecture_manager.config import set_obs_password
 from lecture_manager.platform_utils import IS_MAC, IS_WINDOWS, credential_store_name
 from lecture_manager.ui.sunset import button
 
-ICON = {True: '<span style="color:#2e8b57">✔</span>', False: '<span style="color:#c84332">✘</span>',
-        None: '<span style="color:#b9a9a0">–</span>'}
+ICON = {True: '<span style="color:#2a7d4f">✔</span>', False: '<span style="color:#c23b2c">✘</span>',
+        None: '<span style="color:#85756e">–</span>'}
 
 
 class _Signals(QObject):
