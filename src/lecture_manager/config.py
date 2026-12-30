@@ -55,6 +55,16 @@ class AppSettings:
     def chrome_profile(self) -> Path:
         return Path(self.chrome_profile_dir) if self.chrome_profile_dir else self.settings_dir / "chrome_profile"
 
+    @property
+    def dedicated_browser_dir(self) -> Path:
+        """전용 브라우저 프로그램 파일 (다시 내려받을 수 있음)."""
+        return self.settings_dir / "browser"
+
+    @property
+    def dedicated_browser_profile(self) -> Path:
+        """전용 브라우저의 로그인 상태. Chrome 프로필과 섞지 않는다."""
+        return self.settings_dir / "browser_profile"
+
     # ---- persistence -------------------------------------------------
     @classmethod
     def load(cls, root: Path | None = None) -> "AppSettings":

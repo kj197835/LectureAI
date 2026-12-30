@@ -15,17 +15,19 @@ from pathlib import Path
 from PySide6.QtCore import QItemSelectionModel, QObject, QSize, Qt, Signal, QUrl, QTimer
 from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog,QDoubleSpinBox, QFileDialog,
-    QFormLayout, QGroupBox, QMenu, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
-    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QStackedWidget, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QBoxLayout, QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
+    QFormLayout, QFrame, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
+    QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton, QRadioButton, QScrollArea, QSpinBox,
+    QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from lecture_manager import __version__
 from lecture_manager.acquisition.obs_setup import LOCAL_HOSTS, find_obs, is_obs_running
 from lecture_manager.app_context import AppContext
+from lecture_manager.browser import chromium
 from lecture_manager.browser.chrome_session import SharedChrome
-from lecture_manager.domain.models import RUNNABLE_STATUSES, TERMINAL_STATUSES, AcquireMethod, BatchOptions, EndDetection, Job, JobStatus
+from lecture_manager.domain.models import RUNNABLE_STATUSES, TERMINAL_STATUSES, AcquireMethod, BatchOptions, EndDetection, Job, JobStatus, RecordMode
+from lecture_manager.platform_utils import WINDOW_RECORDING_SUPPORTED
 from lecture_manager.queue.batch_recording import BatchCallbacks, BatchRecordingRunner
 from lecture_manager.queue.url_list import parse_duration, parse_url_list
 from lecture_manager.storage.db import domain_of
@@ -47,6 +49,62 @@ INCOMPLETE_STATUSES = {JobStatus.FAILED, JobStatus.CANCELLED, JobStatus.SKIPPED,
                        JobStatus.PAUSED}
 METHOD_KO = {"auto": "자동", "download": "다운로드", "record": "녹화", "obs_batch": "녹화",
              "audio": "MP3"}
+
+
+class SettingsScrollArea(QScrollArea):
+    """좁은 창에서는 좌우 패널을 위아래로 배치한다."""
+
+    def __init__(self):
+        super().__init__()
+        self.top = QHBoxLayout()
+        self.columns = QHBoxLayout()
+        self.setWidgetResizable(True)
+
+    def resizeEvent(self, event):
+        width = self.width()
+        self.columns.setDirection(QBoxLayout.TopToBottom if width < 790 else QBoxLayout.LeftToRight)
+        self.top.setDirection(QBoxLayout.TopToBottom if width < 650 else QBoxLayout.LeftToRight)
+        super().resizeEvent(event)
+
+
+class RecordingCard(QFrame):
+    def __init__(self, title, badge, description):
+        super().__init__(objectName="card")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(6)
+        header = QHBoxLayout()
+        self.radio = QRadioButton(title)
+        header.addWidget(self.radio)
+        header.addStretch()
+        tag = QLabel(badge, objectName="tag")
+        header.addWidget(tag, 0, Qt.AlignVCenter)
+        layout.addLayout(header)
+        self.note = QLabel(objectName="description")
+        self.note.setWordWrap(True)
+        self.note.setContentsMargins(24, 0, 0, 0)
+        layout.addWidget(self.note)
+        for label in (tag, self.note):
+            label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.describe(description)
+        self.radio.toggled.connect(self._highlight)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def describe(self, text):
+        self.note.setText(text)
+        self.radio.setAccessibleDescription(text)
+
+    def _highlight(self, checked):
+        self.setProperty("selected", checked)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.radio.click()
+        else:
+            super().mouseReleaseEvent(event)
 
 
 class _Bridge(QObject):
@@ -244,6 +302,7 @@ class BatchRecordingWindow(QMainWindow):
         self.thread: threading.Thread | None = None
         # 녹화용 Chrome 은 앱이 켜져 있는 동안 하나를 계속 쓴다 → 로그인한 창 그대로 녹화 (세션 로그인 유지)
         self.chrome = SharedChrome(ctx.make_browser)
+        self.dedicated = SharedChrome(ctx.make_dedicated_browser)
         self.bridge = _Bridge()
         self.bridge.job_updated.connect(self._on_job)
         self.bridge.log.connect(self._append_log)
@@ -618,32 +677,247 @@ class BatchRecordingWindow(QMainWindow):
         self.audio_only.setChecked(self.method.currentData() == AcquireMethod.AUDIO.value)
 
     def _build_settings(self):
-        self.settings_dialog = QDialog(self)
-        self.settings_dialog.setWindowTitle("수집 설정")
-        form_layout = QFormLayout(self.settings_dialog)
-        form_layout.setSpacing(14)
-        self.gap = QDoubleSpinBox(); self.gap.setRange(0, 600); self.gap.setValue(5); self.gap.setSuffix(" 초")
-        self.pre = QDoubleSpinBox(); self.pre.setRange(0, 30); self.pre.setValue(2); self.pre.setSuffix(" 초")
-        self.post = QDoubleSpinBox(); self.post.setRange(0, 60); self.post.setValue(3); self.post.setSuffix(" 초")
-        self.attempts = QSpinBox(); self.attempts.setRange(1, 5); self.attempts.setValue(2)
-        self.end = QComboBox()
-        self.end.addItem("자동 (영상 종료 감지 → 예상 길이)", EndDetection.AUTO.value)
-        self.end.addItem("영상 종료 감지만", EndDetection.VIDEO.value)
-        self.end.addItem("예상 길이만", EndDetection.DURATION.value)
-        self.fullscreen = QCheckBox("전체화면 재생"); self.fullscreen.setChecked(True)
+        dialog = self.settings_dialog = QDialog(self)
+        dialog.setWindowTitle("수집 설정")
+        dialog.setStyleSheet("""
+            QScrollArea, QWidget#body { background: transparent; border: none; }
+            QFrame#card, QFrame#panel { background: #fffefa; border: 1px solid #e3d2c8; border-radius: 12px; }
+            QFrame#card:enabled:hover { border-color: #e68666; }
+            QFrame#card[selected="true"]:enabled { background: #fff0e5; border: 2px solid #d3543a; }
+            QFrame#card:disabled, QComboBox:disabled, QDoubleSpinBox:disabled {
+                background: #f4ede7; color: #796978; border-color: #e5d9d0;
+            }
+            QLabel#description { color: #63576b; font-size: 13px; }
+            QLabel#tag { background: #ffe2ce; color: #953622; font-size: 12px;
+                font-weight: bold; border-radius: 9px; padding: 3px 9px; }
+            QLabel#tag:disabled { background: #e8dfeb; color: #655375; }
+            QRadioButton { font-size: 16px; }
+            QRadioButton:focus { color: #a53626; }
+        """)
+        root = QVBoxLayout(dialog)
+        root.setContentsMargins(20, 16, 20, 16)
+        root.setSpacing(14)
+        scroll = SettingsScrollArea()
+        body = QWidget(objectName="body")
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(16)
+        scroll.setWidget(body)
+        root.addWidget(scroll)
+
         self.method = QComboBox()
-        self.method.addItem("자동 (공개 영상 다운로드 → 안 되면 녹화)", AcquireMethod.AUTO.value)
-        self.method.addItem("다운로드만", AcquireMethod.DOWNLOAD.value)
+        self.method.setAccessibleName("수집 방식")
+        self.method.addItem("자동 · 다운로드 우선", AcquireMethod.AUTO.value)
+        self.method.addItem("영상 다운로드만", AcquireMethod.DOWNLOAD.value)
         self.method.addItem("오디오만 다운로드 (MP3)", AcquireMethod.AUDIO.value)
         self.method.addItem("녹화만", AcquireMethod.RECORD.value)
         self.method.currentIndexChanged.connect(self._sync_audio_only)
-        form = [("수집 방식", self.method), ("항목 간 대기", self.gap), ("녹화→재생", self.pre), ("재생 종료→녹화 종료", self.post),
-                ("최대 시도", self.attempts), ("종료 감지", self.end)]
-        for label, widget in form:
-            form_layout.addRow(label, widget)
-        form_layout.addRow(self.fullscreen)
-        form_layout.addRow(button("OBS 연결 도우미…", self._obs_test))
-        form_layout.addRow(button("적용", self.settings_dialog.accept, "primary"))
+        self.method_hint = QLabel(objectName="description")
+        self.method_hint.setWordWrap(True)
+        top = scroll.top
+        top.setSpacing(12)
+        top.addWidget(QLabel("수집 방식", objectName="current"))
+        top.addWidget(self.method)
+        top.addWidget(self.method_hint, 1)
+        layout.addLayout(top)
+
+        columns = scroll.columns
+        columns.setSpacing(20)
+        layout.addLayout(columns)
+        modes = QVBoxLayout()
+        modes.setSpacing(10)
+        columns.addLayout(modes, 5)
+        modes.addWidget(QLabel("녹화 방식", objectName="current"))
+        self.screen_card = RecordingCard("모니터 전체 녹화", "기본",
+            "Chrome에서 강의를 재생하고 모니터 전체를 녹화합니다. 화면에 뜨는 알림과 다른 창도 함께 찍힙니다.")
+        self.window_card = RecordingCard("Chrome 창의 영상만 녹화", "Windows", "")
+        self.browser_card = RecordingCard("전용 브라우저로 녹화", "Windows", "")
+        self.record_modes = {RecordMode.SCREEN: self.screen_card.radio,
+                             RecordMode.WINDOW: self.window_card.radio,
+                             RecordMode.BROWSER: self.browser_card.radio}
+        group = QButtonGroup(dialog)
+        for card in (self.screen_card, self.window_card, self.browser_card):
+            modes.addWidget(card, 1)
+        for radio in self.record_modes.values():
+            group.addButton(radio)
+        self.audio_hint = QLabel(objectName="description")
+        self.audio_hint.setWordWrap(True)
+        modes.addWidget(self.audio_hint)
+
+        details = QVBoxLayout()
+        details.setSpacing(12)
+        columns.addLayout(details, 4)
+
+        def panel(title):
+            box = QFrame(objectName="panel")
+            details.addWidget(box)
+            rows = QVBoxLayout(box)
+            rows.setContentsMargins(16, 14, 16, 14)
+            rows.setSpacing(10)
+            rows.addWidget(QLabel(title, objectName="current"))
+            return rows
+
+        def field(rows, name, widget):
+            widget.setAccessibleName(name)
+            widget.setMinimumWidth(112)
+            row = QHBoxLayout()
+            row.addWidget(QLabel(name))
+            row.addStretch()
+            row.addWidget(widget)
+            rows.addLayout(row)
+            return widget
+
+        def seconds(rows, name, maximum, default):
+            spin = QDoubleSpinBox()
+            spin.setRange(0, maximum)
+            spin.setValue(default)
+            spin.setSuffix(" 초")
+            return field(rows, name, spin)
+
+        timing = panel("녹화 세부 설정")
+        self.end = QComboBox()
+        self.end.setAccessibleName("녹화 종료 기준")
+        self.end.addItem("자동 (영상 종료 감지 → 예상 길이)", EndDetection.AUTO.value)
+        self.end.addItem("영상 종료 감지만", EndDetection.VIDEO.value)
+        self.end.addItem("예상 길이만", EndDetection.DURATION.value)
+        timing.addWidget(QLabel("녹화 종료 기준"))
+        timing.addWidget(self.end)
+        self.pre = seconds(timing, "녹화 시작 후 재생까지", 30, 2)
+        self.post = seconds(timing, "재생 종료 후 추가 녹화", 60, 3)
+        self.fullscreen = QCheckBox("강의를 전체 화면으로 재생")
+        self.fullscreen.setChecked(True)
+        timing.addWidget(self.fullscreen)
+        self.window_hint = QLabel("창 모드로 재생합니다.", objectName="description")
+        timing.addWidget(self.window_hint)
+
+        queue = panel("대기열 설정")
+        self.gap = seconds(queue, "다음 항목까지 대기", 600, 5)
+        self.attempts = field(queue, "항목별 최대 시도 횟수", QSpinBox())
+        self.attempts.setRange(1, 5)
+        self.attempts.setValue(2)
+        self.attempts.setSuffix(" 회")
+        layout.addStretch()
+
+        actions = QHBoxLayout()
+        actions.addWidget(button("OBS 연결 도우미…", self._obs_test, "link"))
+        actions.addStretch()
+        actions.addWidget(button("취소", dialog.reject))
+        self.apply_settings = button("적용", dialog.accept, "primary")
+        self.apply_settings.setDefault(True)
+        self.apply_settings.setMinimumWidth(100)
+        actions.addWidget(self.apply_settings)
+        root.addLayout(actions)
+        self.screen_card.radio.setChecked(True)
+        group.buttonToggled.connect(lambda _, checked: checked and self._sync_record_modes())
+        self.method.currentIndexChanged.connect(self._sync_record_modes)
+        self._sync_record_modes()
+        size = self.screen().availableGeometry()
+        dialog.resize(min(920, size.width() - 48), min(560, size.height() - 80))
+
+    def _record_mode(self) -> RecordMode:
+        return next((m for m, radio in self.record_modes.items() if radio.isChecked()), RecordMode.SCREEN)
+
+    def _sync_record_modes(self):
+        """녹화하지 않는 수집 방식이면 선택을 유지한 채 끄고, 창 녹화에서는 전체화면 설정을 끈다 (값은 유지)."""
+        method = AcquireMethod(self.method.currentData())
+        self.method_hint.setText({
+            AcquireMethod.AUTO: "먼저 다운로드를 시도하고, 받을 수 없으면 아래 방식으로 녹화합니다.",
+            AcquireMethod.DOWNLOAD: "영상 파일만 다운로드합니다. 녹화 설정은 적용되지 않습니다.",
+            AcquireMethod.AUDIO: "소리만 MP3로 저장합니다. 녹화 설정은 적용되지 않습니다.",
+            AcquireMethod.RECORD: "다운로드를 건너뛰고 아래 방식으로 바로 녹화합니다.",
+        }[method])
+        records = method in (AcquireMethod.AUTO, AcquireMethod.RECORD)
+        local = self.ctx.settings.obs_host.strip().lower() in LOCAL_HOSTS
+        self.screen_card.setEnabled(records)
+        blocked = ("Windows에서만 사용할 수 있습니다. 모니터 전체 녹화를 선택하세요." if not WINDOW_RECORDING_SUPPORTED else
+                   "이 PC에서 실행 중인 OBS에 연결해야 합니다. 아래 OBS 연결 도우미에서 확인하세요." if not local else "")
+        dedicated = "Chrome 없이 전용 브라우저 창의 영상만 녹화합니다. 로그인도 따로 저장됩니다."
+        if not blocked and not self._dedicated_installed():
+            dedicated = f"Chrome 없이 전용 브라우저 창의 영상만 녹화합니다. 처음 한 번 약 {chromium.DOWNLOAD_MB}MB를 내려받습니다."
+        for card, text in (
+                (self.window_card, "전체 화면 없이 영상 영역만 녹화합니다. 다른 창으로 가려도 되지만 Chrome을 최소화하면 녹화가 멈춥니다."),
+                (self.browser_card, dedicated)):
+            card.setEnabled(records and not blocked)
+            card.describe(blocked or text)
+        for control in (self.end, self.pre, self.post):
+            control.setEnabled(records)
+        screen = self._record_mode() == RecordMode.SCREEN
+        self.fullscreen.setVisible(screen)
+        self.fullscreen.setEnabled(records and screen)
+        available = screen or not blocked
+        self.audio_hint.setText("녹화 중에는 다른 앱의 소리도 함께 녹음될 수 있습니다." if screen else
+                                "강의 창의 소리만 녹음합니다. 녹화하는 동안 OBS의 데스크톱 오디오와 마이크는 음소거됩니다.")
+        self.login_button.setText(f"{self._browser_label()} 로그인")
+        self.apply_settings.setEnabled(not records or available)
+        self.window_hint.setVisible(not screen)
+        self.window_hint.setText("녹화 설정을 사용하지 않습니다." if not records else
+                                 "창 모드로 재생합니다." if available else "모니터 전체 녹화를 선택하세요.")
+
+    # ---- 전용 브라우저 ---------------------------------------------------
+    def _uses_dedicated(self) -> bool:
+        return self._record_mode() == RecordMode.BROWSER
+
+    def _browser_label(self) -> str:
+        return "전용 브라우저" if self._uses_dedicated() else "Chrome"
+
+    def _browser(self) -> SharedChrome:
+        return self.dedicated if self._uses_dedicated() else self.chrome
+
+    def _dedicated_installed(self) -> bool:
+        return chromium.installed_exe(self.ctx.settings.dedicated_browser_dir) is not None
+
+    def _ensure_dedicated(self) -> bool:
+        """전용 브라우저가 필요하면 동의를 받고 내려받는다. 바로 쓸 수 있으면 True."""
+        if not self._uses_dedicated() or self._dedicated_installed():
+            return True
+        if QMessageBox.question(
+                self, "전용 브라우저 설치",
+                f"전용 브라우저(Chromium)를 처음 한 번 내려받아야 합니다. (약 {chromium.DOWNLOAD_MB}MB, Playwright 공식 배포본)\n\n"
+                f"저장 위치: {self.ctx.settings.dedicated_browser_dir}\n\n지금 내려받을까요?") != QMessageBox.Yes:
+            return False
+        progress = QProgressDialog("전용 브라우저를 내려받는 중…", "취소", 0, 100, self)
+        progress.setWindowTitle("전용 브라우저 설치")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        state = {"percent": 0, "error": None}
+        stop = threading.Event()
+
+        def work():
+            try:
+                chromium.install(self.ctx.settings.dedicated_browser_dir,
+                                 lambda percent: state.update(percent=percent), stop.is_set)
+            except chromium.InstallCancelled:
+                pass
+            except Exception as e:
+                state["error"] = str(e)
+
+        worker = threading.Thread(target=work, name="install-browser", daemon=True)
+        progress.canceled.connect(stop.set)
+        timer = QTimer(progress)
+
+        def poll():
+            if not worker.is_alive():
+                timer.stop()
+                progress.done(0)
+            elif not stop.is_set():
+                progress.setValue(state["percent"])
+
+        timer.timeout.connect(poll)
+        worker.start()
+        timer.start(100)
+        progress.exec()
+        if worker.is_alive():  # 취소·닫기: 다운로드 프로세스가 끝날 때까지 잠깐 기다린다
+            stop.set()
+            worker.join(15)
+        self._sync_record_modes()
+        if self._dedicated_installed():
+            self._append_log("전용 브라우저를 설치했습니다. '전용 브라우저 로그인'에서 강의 사이트에 로그인하세요.")
+            return True
+        if state["error"]:
+            QMessageBox.warning(self, "전용 브라우저 설치", state["error"])
+        return False
 
     def _restore(self):
         if self.batch_id is None:
@@ -660,8 +934,10 @@ class BatchRecordingWindow(QMainWindow):
         self.end.setCurrentIndex(self.end.findData(opts.end_detection.value))
         self.method.setCurrentIndex(self.method.findData(opts.method.value))
         self.fullscreen.setChecked(opts.fullscreen)
+        self.record_modes[opts.record_mode].setChecked(True)
 
     def _settings(self):
+        self._sync_record_modes()
         previous = self._options()
         if not self.settings_dialog.exec():
             self._apply_options(previous)
@@ -675,6 +951,9 @@ class BatchRecordingWindow(QMainWindow):
                     if job.status in RUNNABLE_STATUSES:
                         self.ctx.db.set_job_adapter(job.id, opts.method.value)
         self._reload()
+        if self.method.currentData() in (AcquireMethod.AUTO.value, AcquireMethod.RECORD.value) \
+                and not self._ensure_dedicated():
+            self._append_log("전용 브라우저를 아직 설치하지 않았습니다. 수집을 시작할 때 다시 안내합니다.")
 
     # ---- data -------------------------------------------------------
     def _options(self) -> BatchOptions:
@@ -683,7 +962,7 @@ class BatchRecordingWindow(QMainWindow):
                             post_roll_seconds=self.post.value(), max_attempts=self.attempts.value(),
                             end_detection=EndDetection(self.end.currentData()),
                             method=AcquireMethod(self.method.currentData()),
-                            fullscreen=self.fullscreen.isChecked())
+                            fullscreen=self.fullscreen.isChecked(), record_mode=self._record_mode())
 
     def _ensure_batch(self) -> int:
         if self.batch_id is None:
@@ -1028,11 +1307,15 @@ class BatchRecordingWindow(QMainWindow):
 
     def _obs_test(self):
         ObsSetupDialog(self.ctx, self).exec()
+        self._sync_record_modes()
 
     def _chrome_login(self):
-        """녹화용 Chrome 프로필을 열어 사용자가 직접 로그인하게 한다 (한 번 로그인하면 유지)."""
+        """선택한 녹화 방식의 브라우저를 열어 사용자가 직접 로그인하게 한다 (한 번 로그인하면 유지)."""
+        label = self._browser_label()
         if self._running():
-            QMessageBox.information(self, "Chrome 로그인", "수집 중에는 열려 있는 녹화용 Chrome 창에서 바로 로그인하세요.")
+            QMessageBox.information(self, f"{label} 로그인", f"수집 중에는 열려 있는 녹화용 {label} 창에서 바로 로그인하세요.")
+            return
+        if not self._ensure_dedicated():
             return
         # 녹화가 필요할 수 있는 사이트마다 첫 강의 주소를 연다 (로그인 페이지로 자연스럽게 이동)
         first_by_domain: dict[str, str] = {}
@@ -1041,28 +1324,29 @@ class BatchRecordingWindow(QMainWindow):
             first_by_domain.setdefault(domain_of(url), url)
         urls = list(first_by_domain.values())[:8]
         if QMessageBox.information(
-                self, "Chrome 로그인",
-                "녹화용 Chrome 창을 엽니다.\n\n"
-                "평소 쓰는 Chrome은 보안 정책(Chrome 136 이상)상 프로그램이 제어할 수 없어서, "
-                "녹화는 이 앱 전용 Chrome으로 합니다.\n"
+                self, f"{label} 로그인",
+                f"녹화용 {label} 창을 엽니다.\n\n"
+                + ("Chrome에서 한 로그인과는 따로 저장되므로 처음에는 다시 로그인해야 합니다.\n" if self._uses_dedicated() else
+                   "평소 쓰는 Chrome은 보안 정책(Chrome 136 이상)상 프로그램이 제어할 수 없어서, "
+                   "녹화는 이 앱 전용 Chrome으로 합니다.\n") +
                 "열린 창에서 강의 사이트에 직접 로그인하세요.\n"
                 "로그인한 뒤 창을 닫지 말고 그대로 두면(최소화 가능) 그 창으로 녹화합니다.\n"
                 "'로그인 상태 유지'를 체크하면 창이나 앱을 닫아도 로그인이 남습니다.\n\n"
                 "(이 앱은 비밀번호나 쿠키를 읽거나 저장하지 않습니다)",
                 QMessageBox.Ok | QMessageBox.Cancel) != QMessageBox.Ok:
             return
-        self._append_log("녹화용 Chrome 창을 여는 중…")
+        self._append_log(f"녹화용 {label} 창을 여는 중…")
         self.login_button.setEnabled(False)
-        future = self.chrome.open_for_login(urls)
+        future = self._browser().open_for_login(urls)
         future.add_done_callback(lambda f: self.bridge.chrome_result.emit(
             "" if f.exception() is None else str(f.exception())))
 
     def _on_chrome_opened(self, error: str):
         self.login_button.setEnabled(not self._running())
         if error:
-            QMessageBox.warning(self, "Chrome 로그인", error)
+            QMessageBox.warning(self, f"{self._browser_label()} 로그인", error)
             return
-        self._append_log("녹화용 Chrome 창을 열었습니다. 로그인한 뒤 창을 닫지 말고 그대로 두세요.")
+        self._append_log(f"녹화용 {self._browser_label()} 창을 열었습니다. 로그인한 뒤 창을 닫지 말고 그대로 두세요.")
 
     # ---- run control ------------------------------------------------
     def _running(self) -> bool:
@@ -1086,6 +1370,8 @@ class BatchRecordingWindow(QMainWindow):
                 return
         if opts.method == AcquireMethod.RECORD and video_jobs and not self._obs_ready_or_skip():
             return
+        if opts.method in (AcquireMethod.AUTO, AcquireMethod.RECORD) and video_jobs and not self._ensure_dedicated():
+            return
         self.ctx.db.save_batch_options(self.batch_id, opts)
         for j in video_jobs:  # 항목별 MP3 선택은 그대로 둔다
             self.ctx.db.set_job_adapter(j.id, self._video_method())
@@ -1095,7 +1381,7 @@ class BatchRecordingWindow(QMainWindow):
                             on_attention=b.attention.emit, on_state=b.state.emit,
                             on_obs_missing=b.obs_missing.emit)
         self.runner = BatchRecordingRunner(self.ctx.db, self.ctx.settings, self.batch_id,
-                                           self.ctx.make_recorder, self.chrome.controller, cb,
+                                           self.ctx.make_recorder, self._browser().controller, cb,
                                            obs_connector=self.ctx.connect_obs)
         self.thread = threading.Thread(target=self.runner.run, name="batch-recording", daemon=True)
         self._on_state("running")
@@ -1230,8 +1516,9 @@ class BatchRecordingWindow(QMainWindow):
             if not self._running():
                 QTimer.singleShot(0, self.close)
             return
-        try:
-            self.chrome.shutdown()  # 녹화용 Chrome 도 함께 닫는다
-        except Exception:
-            pass
+        for browser in (self.chrome, self.dedicated):  # 녹화용 창도 함께 닫는다
+            try:
+                browser.shutdown()
+            except Exception:
+                pass
         event.accept()

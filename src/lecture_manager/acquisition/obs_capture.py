@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Protocol
 
-from lecture_manager.platform_utils import active_display_uuids, main_display_uuid
+from lecture_manager.platform_utils import WINDOW_RECORDING_SUPPORTED, active_display_uuids, main_display_uuid
 
 log = logging.getLogger(__name__)
 
@@ -20,6 +20,20 @@ _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}  # 주 모니터 UUID 는 이 P
 RECORDING_SCENE = "LectureAI 녹화"
 SCREEN_SOURCE = "LectureAI 화면"
 AUDIO_SOURCE = "LectureAI 소리"
+# Chrome 창만 녹화 (F14 C안). 사용자의 장면과 모니터 녹화 장면은 건드리지 않도록 장면을 따로 쓴다.
+WINDOW_SCENE = "LectureAI 창 녹화"
+WINDOW_SOURCE = "LectureAI 창"
+WINDOW_CAPTURE_KIND = "window_capture"
+# 그 창의 프로그램이 내는 소리만 녹음한다. 이때 OBS 전역 입력(데스크톱 오디오·마이크)은 녹화 동안만 음소거한다.
+WINDOW_AUDIO_SOURCE = "LectureAI 창 소리"
+WINDOW_AUDIO_KIND = "wasapi_process_output_capture"
+# 음소거한 입력 이름을 OBS 에 적어 둔다. 앱이 갑자기 꺼져도 다음 수집을 시작할 때 되돌리기 위함.
+_MUTED_REALM, _MUTED_SLOT = "OBS_WEBSOCKET_DATA_REALM_GLOBAL", "lectureai_muted_inputs"
+# method 2 = Windows Graphics Capture: 다른 창에 가려져도 그 창의 화면만 받는다.
+# priority 1 = 제목이 같은 창만: 창이 닫혀도 OBS 가 다른 Chrome 창으로 바꿔 잡지 않는다.
+_WINDOW_SETTINGS = {"method": 2, "priority": 1, "cursor": False, "client_area": True}
+WINDOW_WAIT_SECONDS = 6.0
+_EDGE_X, _EDGE_Y = 4, 2  # 창 테두리 선(1픽셀)이 영상 가장자리에 비치지 않게 더 잘라낼 픽셀 (16:9 유지)
 # Windows: monitor_capture / macOS 13+: screen_capture (ScreenCaptureKit), 이전: display_capture / Linux
 SCREEN_CAPTURE_KINDS = ("monitor_capture", "screen_capture", "display_capture",
                         "pipewire-screen-capture-source", "xshm_input")
@@ -76,6 +90,7 @@ class ObsNotInstalledError(ObsUnavailableError):
 
 class Recorder(Protocol):
     def connect(self) -> str: ...
+    def restore_sound(self) -> None: ...
     def start_recording(self) -> None: ...
     def stop_recording(self) -> Path: ...
     def is_recording(self) -> bool: ...
@@ -91,6 +106,9 @@ class ObsWebsocketRecorder:
         # '캡처 다시 시작' 버튼으로 멈춘 것을 확인한 소스. 버튼을 누르면 OBS 가 다시 시작을 시도하며 '멈춤' 표시를 지우는데,
         # 시도가 실패해도 지워져 다음 확인에서는 멀쩡해 보인다. 그래서 새로 만들 때까지 기억한다.
         self._known_dead: set[str] = set()
+        self._window_mode = False           # select_window 로 고른 창을 녹화하는 중
+        self._scene_before: str | None = None  # 창 녹화가 끝나면 돌아갈 장면
+        self.window_audio_isolated = False  # 창 녹화에서 다른 앱의 소리를 뺐는지
 
     def connect(self) -> str:
         try:
@@ -266,6 +284,169 @@ class ObsWebsocketRecorder:
             fitted.append(name)
         return fitted
 
+    # ---- 창만 녹화 (F14 C안) ---------------------------------------------
+    def canvas_size(self) -> tuple[int, int]:
+        v = self._require().get_video_settings()
+        return int(v.base_width), int(v.base_height)
+
+    def select_window(self, title: str, view: dict) -> None:
+        """제목에 title 이 들어 있는 창을 창 녹화 장면에 잡고 영상 영역만 남긴다.
+
+        view: 페이지 영역 크기와 그 안의 영상 위치 (실제 픽셀) {"width", "height", "box": (x, y, w, h)}.
+        창을 잡지 못하면 ObsCaptureLost. 모니터 전체나 다른 창으로 대신하지 않는다.
+        """
+        c = self._require()
+        if not WINDOW_RECORDING_SUPPORTED or self.host.strip().lower() not in _LOCAL_HOSTS:
+            raise ObsUnavailableError("창 녹화는 Windows 에서 이 PC 의 OBS 를 쓸 때만 지원합니다. "
+                                      "설정에서 녹화 방식을 '모니터 전체 녹화'로 바꾸세요.")
+        if self.is_recording():
+            raise ObsUnavailableError("OBS가 이미 녹화 중입니다. 다른 녹화를 먼저 종료하세요.")
+        kinds = set(c.get_input_kind_list(True).input_kinds)
+        if WINDOW_CAPTURE_KIND not in kinds:
+            raise ObsUnavailableError("이 OBS에서 창 캡처 소스를 찾지 못했습니다.")
+        if WINDOW_SCENE not in [s["sceneName"] for s in c.get_scene_list().scenes]:
+            c.create_scene(WINDOW_SCENE)
+        inputs = {i["inputName"]: i["inputKind"] for i in c.get_input_list().inputs}
+        present = {i["sourceName"] for i in c.get_scene_item_list(WINDOW_SCENE).scene_items}
+        if WINDOW_SOURCE not in present:
+            self._add_source(c, WINDOW_SCENE, WINDOW_SOURCE, WINDOW_CAPTURE_KIND, inputs)
+        isolate = WINDOW_AUDIO_KIND in kinds
+        if not isolate and not c.get_special_inputs().desktop1 and AUDIO_SOURCE not in present:
+            audio_kind = next((k for k in DESKTOP_AUDIO_KINDS if k in kinds), None)
+            if audio_kind:
+                self._add_source(c, WINDOW_SCENE, AUDIO_SOURCE, audio_kind, inputs)
+        # 창 캡처는 그 장면이 현재 장면일 때만 화면을 받는다
+        current = c.get_current_program_scene().current_program_scene_name
+        if current != WINDOW_SCENE:
+            self._scene_before = current
+            c.set_current_program_scene(WINDOW_SCENE)
+        self._window_mode = True
+
+        deadline = time.monotonic() + WINDOW_WAIT_SECONDS
+        # 이전에 잡은 창을 먼저 놓아야 아래에서 읽는 크기가 새로 잡은 창의 것임을 알 수 있다
+        c.set_input_settings(WINDOW_SOURCE, {**_WINDOW_SETTINGS, "window": ""}, True)
+        while self._window_size()[0] and time.monotonic() < deadline:
+            time.sleep(0.1)
+        chosen = None
+        last = (0, 0)
+        while time.monotonic() < deadline:
+            if chosen is None:
+                items = c.get_input_properties_list_property_items(WINDOW_SOURCE, "window").property_items
+                chosen = next((i["itemValue"] for i in items if title in i["itemName"]), None)
+                if chosen:
+                    c.set_input_settings(WINDOW_SOURCE, {**_WINDOW_SETTINGS, "window": chosen}, True)
+            else:
+                size = self._window_size()
+                if size == last and size[0] >= view["width"] - 2 and size[1] >= view["height"] - 2:
+                    break
+                last = size
+            time.sleep(0.15)
+        else:
+            raise ObsCaptureLost("OBS가 강의 창을 잡지 못해 녹화하지 않았습니다. "
+                                 "강의 창이 최소화되지 않았는지 확인한 뒤 '재개'를 누르세요.")
+        cw, ch = self.canvas_size()
+        c.set_scene_item_transform(WINDOW_SCENE, self._window_item(), {
+            "positionX": 0.0, "positionY": 0.0, "alignment": 5, "rotation": 0.0, "scaleX": 1.0, "scaleY": 1.0,
+            "boundsType": "OBS_BOUNDS_SCALE_INNER", "boundsAlignment": 0,
+            "boundsWidth": float(cw), "boundsHeight": float(ch), **window_crop(*last, view)})
+        settle = 0.0
+        if isolate:
+            self._capture_window_audio(chosen, WINDOW_AUDIO_SOURCE in inputs)
+            self._mute_globals()
+            settle = 1.0  # OBS 가 제목으로 프로그램을 찾아 소리를 잡을 시간 (그 뒤에 제목을 되돌린다)
+        self.window_audio_isolated = isolate
+        # 장면 전환 효과(페이드) 동안 이전 장면이 비치지 않게 끝날 때까지 기다린다
+        try:
+            fade = (c.get_current_scene_transition().transition_duration or 0) / 1000
+        except Exception:
+            fade = 0.3
+        time.sleep(max(min(fade, 3.0) + 0.2, settle))
+        log.info("OBS 창 녹화 준비: 창 %dx%d, 영상 영역 %s", *last, view["box"])
+
+    def _window_item(self) -> int:
+        items = self._require().get_scene_item_list(WINDOW_SCENE).scene_items
+        return next(i["sceneItemId"] for i in items if i["sourceName"] == WINDOW_SOURCE)
+
+    def _window_size(self) -> tuple[int, int]:
+        """잡은 창의 크기. 창이 닫히거나 최소화되면 (0, 0)."""
+        t = self._require().get_scene_item_transform(WINDOW_SCENE, self._window_item()).scene_item_transform
+        return int(t.get("sourceWidth") or 0), int(t.get("sourceHeight") or 0)
+
+    def _capture_window_audio(self, window: str, exists: bool) -> None:
+        """창 소리 소스를 창마다 새로 만든다. 있던 소스의 창만 바꾸면 OBS 가 몇 초 뒤에야 다시 찾는데,
+        그때는 제목이 이미 되돌아가 있어 소리가 전혀 녹음되지 않는다."""
+        c = self._require()
+        if exists:
+            c.remove_input(WINDOW_AUDIO_SOURCE)
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                c.create_input(WINDOW_SCENE, WINDOW_AUDIO_SOURCE, WINDOW_AUDIO_KIND, {"window": window, "priority": 1}, True)
+                return
+            except Exception:  # 지운 소스가 OBS 에서 사라지기까지 잠깐 걸린다
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.1)
+
+    def _mute_globals(self) -> None:
+        c = self._require()
+        special = c.get_special_inputs()
+        slots = ("desktop1", "desktop2", "mic1", "mic2", "mic3", "mic4")
+        names = [n for n in (getattr(special, s, None) for s in slots) if n and not c.get_input_mute(n).input_muted]
+        if names:
+            noted = getattr(c.get_persistent_data(_MUTED_REALM, _MUTED_SLOT), "slot_value", None) or []
+            c.set_persistent_data(_MUTED_REALM, _MUTED_SLOT, [*noted, *names])  # 음소거하기 전에 적어 둔다
+            for name in names:
+                c.set_input_mute(name, True)
+
+    def restore_sound(self) -> None:
+        """지난번에 앱이 갑자기 꺼져 남은 음소거를 되돌린다. 수집을 시작할 때 한 번만 부른다.
+        (연결할 때마다 부르면 수집 중에 연 'OBS 연결 도우미'가 녹화용 음소거를 풀어 버린다)"""
+        try:
+            if not self.is_recording():
+                self._unmute_globals()
+        except Exception as e:
+            log.warning("OBS 음소거 상태 확인 실패: %s", type(e).__name__)
+
+    def _unmute_globals(self) -> None:
+        """이 앱이 음소거한 입력만 되돌린다. 사용자가 직접 음소거한 것은 그대로 둔다."""
+        c = self._require()
+        names = getattr(c.get_persistent_data(_MUTED_REALM, _MUTED_SLOT), "slot_value", None) or []
+        if not names:
+            return
+        existing = {i["inputName"] for i in c.get_input_list().inputs}
+        for name in names:
+            if name in existing:
+                c.set_input_mute(name, False)
+        c.set_persistent_data(_MUTED_REALM, _MUTED_SLOT, [])
+
+    def release_window(self) -> None:
+        """창 녹화를 끝내고 원래 장면과 소리 설정으로 되돌린다. 여러 번 불러도 된다."""
+        if not self._window_mode:
+            return
+        self._window_mode = False
+        try:
+            self._unmute_globals()
+        except Exception as e:
+            log.warning("OBS 데스크톱 오디오 음소거 해제 실패: %s", type(e).__name__)
+        scene, self._scene_before = self._scene_before, None
+        try:
+            self._leave_window_scene(scene)
+        except Exception as e:
+            log.warning("OBS 원래 장면 복원 실패: %s", type(e).__name__)
+
+    def _leave_window_scene(self, scene: str | None = None) -> bool:
+        """현재 장면이 창 녹화 장면이면 scene(없으면 모니터 녹화 장면)으로 바꾼다. 갈 곳이 없으면 False."""
+        c = self._require()
+        if c.get_current_program_scene().current_program_scene_name != WINDOW_SCENE:
+            return True
+        names = [s["sceneName"] for s in c.get_scene_list().scenes]
+        target = next((n for n in (scene, self.scene, RECORDING_SCENE) if n in names), None)
+        if target is None:
+            return False
+        c.set_current_program_scene(target)
+        return True
+
     # ---- 멈춘 캡처 살리기 -------------------------------------------------
     def capture_problems(self, scene: str | None = None) -> list[str]:
         """녹화 장면에서 멈춘 macOS 화면·소리 캡처 소스 이름 목록 (멈춘 것이 없으면 빈 목록).
@@ -274,6 +455,8 @@ class ObsWebsocketRecorder:
         눌리면 캡처가 멈춰 있던 것 (정상일 때는 버튼이 비활성이라 눌리지 않는다).
         """
         c = self._require()
+        if self._window_mode:
+            return [] if self._window_size()[0] else [WINDOW_SOURCE]
         scene = scene or self.scene or c.get_current_program_scene().current_program_scene_name
         inputs = {i["inputName"]: i["inputKind"] for i in c.get_input_list().inputs}
         dead = []
@@ -394,15 +577,10 @@ class ObsWebsocketRecorder:
         c = self._require()
         if self.is_recording():
             raise ObsUnavailableError("OBS가 이미 녹화 중입니다. 다른 녹화를 먼저 종료하세요.")
-        if self.scene:
-            c.set_current_program_scene(self.scene)
-        try:  # 모니터가 비어 있는 화면 캡처 → 빈 화면 녹화 방지, 캔버스보다 큰 화면 → 일부만 녹화 방지
-            changed = self.ensure_monitor_selected()
-            changed += self.fit_to_canvas()
-            if changed:
-                time.sleep(1.0)  # 캡처가 실제 화면을 받기 시작할 시간
-        except Exception as e:
-            log.warning("화면 캡처 확인 실패: %s", type(e).__name__)
+        if not self._window_mode:
+            self._prepare_screen(c)
+        elif self.window_audio_isolated:
+            self._mute_globals()  # 준비한 뒤 음소거가 풀렸을 수 있다
         try:
             c.start_record()
         except Exception as e:
@@ -418,6 +596,20 @@ class ObsWebsocketRecorder:
             except Exception as cleanup:
                 raise ObsStateUnknown("OBS 녹화 시작 및 종료 확인 실패. OBS에서 녹화 상태를 확인하세요.") from cleanup
             raise ObsUnavailableError("녹화 시작을 확인하지 못해 OBS 녹화를 중지했습니다.") from e
+
+    def _prepare_screen(self, c) -> None:
+        if self.scene:
+            c.set_current_program_scene(self.scene)
+        elif not self._leave_window_scene():  # 창 녹화 중 앱이 갑자기 꺼져 그 장면이 남은 경우
+            raise ObsUnavailableError(f"OBS의 현재 장면이 '{WINDOW_SCENE}'입니다. OBS에서 녹화할 장면을 고르거나 "
+                                      "설정 → 'OBS 연결 도우미'에서 장면을 구성하세요.")
+        try:  # 모니터가 비어 있는 화면 캡처 → 빈 화면 녹화 방지, 캔버스보다 큰 화면 → 일부만 녹화 방지
+            changed = self.ensure_monitor_selected()
+            changed += self.fit_to_canvas()
+            if changed:
+                time.sleep(1.0)  # 캡처가 실제 화면을 받기 시작할 시간
+        except Exception as e:
+            log.warning("화면 캡처 확인 실패: %s", type(e).__name__)
 
     def _wait_active(self, expected: bool) -> None:
         deadline = time.monotonic() + 5
@@ -441,6 +633,7 @@ class ObsWebsocketRecorder:
             self._wait_active(False)
         except Exception as e:
             raise ObsStateUnknown("OBS 녹화 종료를 확인하지 못했습니다. OBS에서 녹화 상태를 확인하세요.") from e
+        self.release_window()
         path = getattr(resp, "output_path", None)
         if not path or not str(path).strip():
             raise ObsUnavailableError("녹화는 종료됐지만 OBS에서 파일 경로를 받지 못했습니다.")
@@ -451,11 +644,26 @@ class ObsWebsocketRecorder:
 
     def disconnect(self) -> None:
         if self._client is not None:
+            self.release_window()
             try:
                 self._client.disconnect()
             except Exception:
                 pass
             self._client = None
+
+
+def window_crop(source_width: int, source_height: int, view: dict) -> dict:
+    """창 전체 화면에서 영상 영역만 남기는 자르기 값. 페이지 영역은 창의 아래쪽에 있고 탭·주소창은 그 위에 있다."""
+    side = max(0.0, (source_width - view["width"]) / 2)
+    top = max(0.0, source_height - view["height"] - side)
+    x, y, w, h = view["box"]
+    left, right = max(0.0, x), min(float(view["width"]), x + w)
+    upper, lower = max(0.0, y), min(float(view["height"]), y + h)
+    if right - left < 16 or lower - upper < 16:  # 영상이 화면 밖 → 페이지 영역 전체
+        left, right, upper, lower = 0.0, float(view["width"]), 0.0, float(view["height"])
+    return {"cropLeft": round(side + left) + _EDGE_X, "cropTop": round(top + upper) + _EDGE_Y,
+            "cropRight": max(0, round(source_width - side - right)) + _EDGE_X,
+            "cropBottom": max(0, round(source_height - top - lower)) + _EDGE_Y}
 
 
 def _settable_transform(t: dict) -> dict:

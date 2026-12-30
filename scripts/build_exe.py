@@ -6,6 +6,7 @@
     python scripts/build_exe.py --onefile  # 단일 파일 — 배포가 간편, 첫 실행이 느림
 
 Chrome은 시스템에 설치된 것을 쓰므로(channel="chrome") Playwright 브라우저는 포함하지 않는다.
+'전용 브라우저로 녹화'용 Chromium 은 사용자가 고를 때 앱이 내려받는다(browser/chromium.py).
 OBS, FFmpeg도 포함하지 않는다(선택 설치 도구).
 """
 

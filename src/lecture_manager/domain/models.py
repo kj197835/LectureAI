@@ -34,6 +34,14 @@ class AcquireMethod(StrEnum):
     AUDIO = "audio"        # 소리만 MP3 로 다운로드 (녹화로 전환하지 않음)
 
 
+class RecordMode(StrEnum):
+    """녹화 방식 (F14)."""
+
+    SCREEN = "screen"      # 현재 방식: 모니터 전체 녹화
+    WINDOW = "window"      # C안: 녹화용 Chrome 창의 영상 영역만 녹화
+    BROWSER = "browser"    # B안: 전용 브라우저(Chromium) 창의 영상 영역만 녹화
+
+
 @dataclass
 class Project:
     id: int
@@ -101,6 +109,7 @@ class BatchOptions:
     fullscreen: bool = True             # 재생 시 영상 전체화면 시도
     file_settle_seconds: float = 2.0    # OBS 파일 쓰기 완료 대기
     max_height: int = 1080              # 다운로드 최대 해상도
+    record_mode: RecordMode = RecordMode.SCREEN  # 값이 없는 기존 목록은 현재 방식
 
     def to_dict(self) -> dict:
         return {k: (str(v) if isinstance(v, StrEnum) else v) for k, v in self.__dict__.items()}
@@ -114,6 +123,8 @@ class BatchOptions:
                     value = EndDetection(value)
                 elif key == "method":
                     value = AcquireMethod(value)
+                elif key == "record_mode":
+                    value = RecordMode(value)
                 setattr(opts, key, value)
         return opts
 

@@ -26,6 +26,9 @@ class FakeRecorder:
     def connect(self):
         return "fake obs"
 
+    def restore_sound(self):
+        pass
+
     def start_recording(self):
         assert not self.active
         self.active, self.starts = True, self.starts + 1

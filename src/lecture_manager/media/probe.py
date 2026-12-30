@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +33,23 @@ def sha256_file(path: Path, chunk: int = 4 * 1024 * 1024) -> str:
         while block := f.read(chunk):
             h.update(block)
     return h.hexdigest()
+
+
+def is_silent(path: Path, seconds: int = 300) -> bool | None:
+    """앞부분(seconds 초)에 소리가 전혀 없으면 True. FFmpeg 가 없거나 확인할 수 없으면 None."""
+    ffmpeg = find_executable("ffmpeg")
+    if not ffmpeg:
+        return None
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-nostdin", "-hide_banner", "-t", str(seconds), "-i", str(path), "-map", "0:a:0",
+             "-af", "volumedetect", "-f", "null", "-"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+            creationflags=no_window_flags())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = re.search(r"max_volume: (-?[\d.]+|-inf) dB", proc.stderr)
+    return float(match[1]) < -80 if match else None
 
 
 def probe_media(path: Path) -> MediaInfo:

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
 import shutil
 import threading
 import time
@@ -40,9 +41,9 @@ from lecture_manager.acquisition.public_download import (
 )
 from lecture_manager.browser.chrome_session import BrowserController, PageAccessError, VideoState
 from lecture_manager.config import AppSettings
-from lecture_manager.domain.models import AcquireMethod, BatchOptions, EndDetection, Job, JobStatus, Lecture, RUNNABLE_STATUSES
+from lecture_manager.domain.models import AcquireMethod, BatchOptions, EndDetection, Job, JobStatus, Lecture, RecordMode, RUNNABLE_STATUSES
 from lecture_manager.platform_utils import keep_awake
-from lecture_manager.media.probe import MediaInfo, MediaValidationError, probe_media, sha256_file
+from lecture_manager.media.probe import MediaInfo, MediaValidationError, is_silent, probe_media, sha256_file
 from lecture_manager.storage.db import Database
 from lecture_manager.storage.paths import (
     file_in_use, free_space_mb, hide_folder, lecture_file, metadata_path, move_into_place, project_dir, write_json,
@@ -52,6 +53,8 @@ log = logging.getLogger(__name__)
 
 # 녹화 중 OBS 화면·소리 캡처가 멈췄는지 확인하는 간격(초). 멈추면 검은 화면·무음이 녹화되므로 강의를 다시 녹화한다.
 CAPTURE_CHECK_SECONDS = 10.0
+# 창 녹화는 창을 최소화하는 순간 화면이 멈추므로 자주 확인한다 (한 번에 몇 ms).
+WINDOW_CHECK_SECONDS = 1.0
 
 
 class _Skip(Exception):
@@ -407,6 +410,7 @@ class BatchRecordingRunner:
                 raise ObsNotInstalledError(self._obs_missing)
             try:  # 실패 시 ObsUnavailableError
                 self.recorder = self.obs_connector(self.recorder_factory, self._log, self._cancel.is_set)
+                self.recorder.restore_sound()
             except ObsNotInstalledError as e:
                 self._obs_missing = str(e)
                 self.cb.on_obs_missing(str(e))
@@ -426,7 +430,7 @@ class BatchRecordingRunner:
         if opts.end_detection == EndDetection.DURATION and not lecture.expected_duration:
             raise _Fatal("선택 항목에서 예상 길이를 설정한 뒤 다시 시작하세요.")
         self._check_disk(lecture)
-        self._update(job.id, message="OBS와 Chrome 준비 중")
+        self._update(job.id, message=f"OBS와 {self._browser_name} 준비 중")
         self._ensure_recording_tools()
 
         self._log(f"{tag}: 페이지 여는 중")
@@ -491,14 +495,19 @@ class BatchRecordingRunner:
         opts = self.options
         prepare = getattr(self.browser, "prepare_video", None)
         try:
-            if prepare:
+            if self._window_mode:
+                self._prepare_window(tag)
+            elif prepare:
                 prepare(opts.fullscreen)
             self._check_interrupt()
             self._update(job.id, message="OBS 녹화 시작 확인 중")
-            self._ensure_capture(tag)
+            if not self._window_mode:
+                self._ensure_capture(tag)
             self.recorder.start_recording()
         except Exception:
             self._stop_playback()
+            if self._window_mode:
+                self.recorder.release_window()
             raise
         self._recording = True
         started = datetime.now()
@@ -506,7 +515,7 @@ class BatchRecordingRunner:
                    "stop_confirmed": False}
         self._recording_events.setdefault(job.id, []).append(attempt)
         self._next_status_check = 0.0
-        self._next_capture_check = time.monotonic() + CAPTURE_CHECK_SECONDS
+        self._next_capture_check = time.monotonic() + (0 if self._window_mode else CAPTURE_CHECK_SECONDS)
         try:
             end_reason = self._play_and_wait(job, lecture, video, mode, tag)
             self._update(job.id, message="OBS 녹화 종료 확인 중")
@@ -522,6 +531,27 @@ class BatchRecordingRunner:
                 self._stop_playback()
         self._log(f"{tag}: 녹화 종료 ({end_reason})")
         return RecordingResult(end_reason, attempt["started_at"], attempt["ended_at"], raw)
+
+    @property
+    def _window_mode(self) -> bool:
+        return self.options.record_mode in (RecordMode.WINDOW, RecordMode.BROWSER)
+
+    @property
+    def _browser_name(self) -> str:
+        return "전용 브라우저" if self.options.record_mode == RecordMode.BROWSER else "Chrome"
+
+    def _prepare_window(self, tag: str) -> None:
+        """강의 창만 녹화할 준비. 창을 잡지 못하면 다른 화면으로 대신하지 않고 대기열을 멈춘다."""
+        title = f"LectureAI-{secrets.token_hex(4)}"  # 사용자의 다른 Chrome 창과 헷갈리지 않는 고유한 제목
+        view = self.browser.prepare_window(title, *self.recorder.canvas_size())
+        try:
+            self.recorder.select_window(title, view)
+        except ObsCaptureLost as e:
+            raise _NeedsUser(str(e)) from None
+        finally:
+            self.browser.release_title()
+        if not self.recorder.window_audio_isolated:
+            self._log(f"{tag}: 이 PC에서는 소리를 분리할 수 없어 다른 앱의 소리도 함께 녹음됩니다")
 
     def _ensure_capture(self, tag: str) -> None:
         """녹화 직전에 OBS 화면·소리 캡처가 살아 있는지 확인한다. 살리지 못하면 대기열을 멈추고 사용자에게 알린다
@@ -541,17 +571,20 @@ class BatchRecordingRunner:
         for note in notes:
             self._log(f"{tag}: {note}")
 
-    def _check_capture(self) -> None:
+    def _check_capture(self, force=False) -> None:
         now = time.monotonic()
         watch = getattr(self.recorder, "capture_problems", None)
-        if watch is None or now < self._next_capture_check:
+        if watch is None or (now < self._next_capture_check and not (force and self._window_mode)):
             return
-        self._next_capture_check = now + CAPTURE_CHECK_SECONDS
+        self._next_capture_check = now + (WINDOW_CHECK_SECONDS if self._window_mode else CAPTURE_CHECK_SECONDS)
         try:
             dead = watch()
         except Exception as e:
             log.warning("OBS 캡처 상태 확인 실패: %s", type(e).__name__)
             return
+        if dead and self._window_mode:
+            raise _NeedsUser(f"녹화 중 {self._browser_name} 창이 최소화되거나 닫혀 녹화를 멈췄습니다. 창을 최소화하지 말고 "
+                             "'재개'를 누르면 이 강의를 처음부터 다시 녹화합니다. (다른 창으로 가리는 것은 괜찮습니다)")
         if dead:
             raise _Retryable(f"녹화 중 OBS '{', '.join(dead)}' 캡처가 끊겼습니다 (원격 연결 변경 등). 처음부터 다시 녹화합니다")
 
@@ -572,7 +605,7 @@ class BatchRecordingRunner:
             if not hasattr(self.browser, "hold_frame"):
                 self._stop_playback()
             raise ObsUnavailableError("OBS 녹화가 강의 도중 종료됐습니다. 출력 폴더와 저장 공간을 확인하세요.")
-        self._check_capture()
+        self._check_capture(force)
 
     def _stop_once(self) -> Path:
         # 종료 응답이 유실돼도 같은 요청을 다시 보내 다른 녹화를 끄지 않는다.
@@ -589,6 +622,7 @@ class BatchRecordingRunner:
 
     def _play_and_wait(self, job, lecture, video, mode, tag):
         opts = self.options
+        fullscreen = opts.fullscreen and not self._window_mode
         self._verify_active(force=True)
         self._update(job.id, message="녹화 중")
         self._log(f"{tag}: 녹화 시작")
@@ -597,13 +631,13 @@ class BatchRecordingRunner:
 
         if mode == EndDetection.DURATION:
             try:
-                self.browser.play(opts.fullscreen)
+                self.browser.play(fullscreen)
             except Exception:
                 self._log(f"{tag}: 자동 재생 실패 – 브라우저에서 직접 재생해 주세요")
-                self._update(job.id, message="녹화 중 · Chrome에서 직접 재생하세요")
+                self._update(job.id, message=f"녹화 중 · {self._browser_name}에서 직접 재생하세요")
             end_reason = self._wait_duration(job, float(lecture.expected_duration))
         else:
-            self.browser.play(opts.fullscreen)
+            self.browser.play(fullscreen)
             end_reason = self._wait_video_end(job, lecture, video)
 
         hold = getattr(self.browser, "hold_frame", self.browser.stop_video)
@@ -698,6 +732,8 @@ class BatchRecordingRunner:
             warnings.append("ffprobe 미설치로 길이/형식 검증을 건너뜀")
         if info.duration and lecture.expected_duration and info.duration < lecture.expected_duration * 0.8:
             warnings.append(f"영상 길이({info.duration:.0f}s)가 예상 길이({lecture.expected_duration}s)보다 짧습니다")
+        if source_type == "obs_recording" and is_silent(final):
+            warnings.append("녹화 파일의 앞부분에 소리가 없습니다. 강의 음소거와 OBS 소리 설정을 확인하세요")
         meta = {
             "lecture": asdict(lecture),
             "asset": asdict(asset),

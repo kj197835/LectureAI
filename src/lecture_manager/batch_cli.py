@@ -14,7 +14,9 @@ import threading
 from pathlib import Path
 
 from lecture_manager.app_context import AppContext
-from lecture_manager.domain.models import AcquireMethod, BatchOptions, EndDetection
+from lecture_manager.browser import chromium
+from lecture_manager.config import AppSettings
+from lecture_manager.domain.models import AcquireMethod, BatchOptions, EndDetection, RecordMode
 from lecture_manager.queue.batch_recording import BatchCallbacks, BatchRecordingRunner
 from lecture_manager.queue.url_list import parse_url_list
 
@@ -31,7 +33,8 @@ def _run_batch(ctx: AppContext, batch_id: int) -> int:
         on_attention=attention,
         on_job_update=lambda j: None,
     )
-    runner = BatchRecordingRunner(ctx.db, ctx.settings, batch_id, ctx.make_recorder, ctx.make_browser, cb,
+    runner = BatchRecordingRunner(ctx.db, ctx.settings, batch_id, ctx.make_recorder,
+                                  ctx.browser_factory(ctx.db.batch_options(batch_id).record_mode), cb,
                                   obs_connector=ctx.connect_obs)
     signal.signal(signal.SIGINT, lambda *_: runner.cancel())
     t = threading.Thread(target=runner.run, daemon=True)
@@ -55,6 +58,8 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("obs-test", help="OBS 연결 테스트")
 
+    sub.add_parser("install-browser", help=f"전용 브라우저 설치 (약 {chromium.DOWNLOAD_MB}MB 다운로드)")
+
     run = sub.add_parser("run", help="URL 목록 파일로 새 배치 실행")
     run.add_argument("url_file", type=Path)
     run.add_argument("--project", default="Default")
@@ -65,6 +70,9 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--end", choices=[e.value for e in EndDetection], default="auto")
     run.add_argument("--attempts", type=int, default=2)
     run.add_argument("--no-fullscreen", action="store_true")
+    run.add_argument("--record-mode", choices=[m.value for m in RecordMode], default="screen",
+                     help="screen=모니터 전체 / window=Chrome 창만 (Windows) / "
+                          "browser=전용 브라우저 창만 (Windows, 먼저 install-browser)")
     run.add_argument("--dry-run", action="store_true", help="목록 해석 결과만 출력")
 
     sub.add_parser("resume", help="마지막 배치의 남은 항목 이어서 실행")
@@ -79,6 +87,16 @@ def main(argv: list[str] | None = None) -> int:
         if not d.installed and d.local:
             print(f"\n다운로드: {DOWNLOAD_URL}" + (f"\n설치 명령: {install_command()}" if install_command() else ""))
         return 0 if d.connected else 1
+
+    if args.cmd == "install-browser":
+        folder = AppSettings.load().dedicated_browser_dir
+        try:
+            exe = chromium.installed_exe(folder) or chromium.install(folder, lambda p: print(f"\r{p}%", end="", flush=True))
+        except RuntimeError as e:
+            print(f"\n[오류] {e}")
+            return 1
+        print(f"\n전용 브라우저 준비됨: {exe}")
+        return 0
 
     if args.cmd == "resume":
         ctx = AppContext()
@@ -109,7 +127,8 @@ def main(argv: list[str] | None = None) -> int:
     project = ctx.db.ensure_project(args.project, str(ctx.settings.root_path))
     opts = BatchOptions(gap_seconds=args.gap, end_detection=EndDetection(args.end),
                         method=AcquireMethod(args.method),
-                        max_attempts=args.attempts, fullscreen=not args.no_fullscreen)
+                        max_attempts=args.attempts, fullscreen=not args.no_fullscreen,
+                        record_mode=RecordMode(args.record_mode))
     batch_id = ctx.db.create_batch(project.id, args.url_file.stem, opts)
     ctx.db.add_batch_items(batch_id, result.items, course=args.course)
     return _run_batch(ctx, batch_id)

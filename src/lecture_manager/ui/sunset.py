@@ -133,6 +133,14 @@ QCheckBox::indicator, QGroupBox::indicator { width:16px; height:16px; background
  border:1px solid #a08478; border-radius:4px; }
 QCheckBox::indicator:hover, QGroupBox::indicator:hover, QCheckBox::indicator:focus { border-color:#b73c30; }
 QCheckBox::indicator:checked, QGroupBox::indicator:checked { background:#c94331; border-color:#b93a2a; image:%(check)s; }
+QCheckBox:disabled { color:#85706a; }
+QCheckBox::indicator:checked:disabled { background:#a08478; border-color:#a08478; }
+QRadioButton { spacing:8px; font-weight:600; }
+QRadioButton:disabled { color:#85706a; }
+QRadioButton::indicator { width:14px; height:14px; background:#fffefa; border:1px solid #a08478; border-radius:8px; }
+QRadioButton::indicator:hover, QRadioButton::indicator:focus { border-color:#b73c30; }
+QRadioButton::indicator:checked { width:6px; height:6px; border:5px solid #c94331; }
+QRadioButton::indicator:checked:disabled { border-color:#a08478; }
 QGroupBox { background:#fff5ea; border:1px solid #ecd8cb; border-radius:8px; margin-top:26px; padding:8px 6px 6px 6px; }
 QGroupBox::title { subcontrol-origin:margin; subcontrol-position:top left; padding:2px 4px; }
 QTableWidget { background:#fff9f1; border:0; outline:0; selection-background-color:#ffc9a8; selection-color:#272343; }

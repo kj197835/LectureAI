@@ -8,8 +8,10 @@ from logging.handlers import RotatingFileHandler
 
 from lecture_manager.acquisition.obs_capture import ObsWebsocketRecorder
 from lecture_manager.acquisition.obs_setup import connect_or_launch, resolve_connection
+from lecture_manager.browser import chromium
 from lecture_manager.browser.chrome_session import PlaywrightChromeController
 from lecture_manager.config import AppSettings, get_obs_password
+from lecture_manager.domain.models import RecordMode
 from lecture_manager.storage.db import Database
 
 
@@ -61,3 +63,14 @@ class AppContext:
     def make_browser(self) -> PlaywrightChromeController:
         return PlaywrightChromeController(self.settings.chrome_profile, self.settings.login_url_patterns,
                                           channel=self.settings.browser_channel)
+
+    def make_dedicated_browser(self) -> PlaywrightChromeController:
+        s = self.settings
+        exe = chromium.installed_exe(s.dedicated_browser_dir)
+        if exe is None:
+            raise RuntimeError("전용 브라우저가 설치되어 있지 않습니다. 설정에서 '전용 브라우저로 녹화'를 적용해 설치한 뒤 다시 시도하세요.")
+        return PlaywrightChromeController(s.dedicated_browser_profile, s.login_url_patterns, channel=None,
+                                          executable=exe, label="전용 브라우저")
+
+    def browser_factory(self, mode: RecordMode):
+        return self.make_dedicated_browser if mode == RecordMode.BROWSER else self.make_browser

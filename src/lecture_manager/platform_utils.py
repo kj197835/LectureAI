@@ -47,6 +47,10 @@ def default_root(home: Path | None = None) -> Path:
     return legacy
 
 
+# '창만 녹화'(F14 C안)는 Windows 의 OBS 창 캡처로만 확인했다. macOS 는 검증 후 지원한다.
+WINDOW_RECORDING_SUPPORTED = IS_WINDOWS
+
+
 def find_executable(name: str) -> str | None:
     found = shutil.which(name)
     if found:

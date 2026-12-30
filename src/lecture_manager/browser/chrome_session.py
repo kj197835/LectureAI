@@ -189,6 +189,23 @@ async () => {
 """
 
 
+# 창 녹화: OBS 가 이 창을 정확히 고르도록 제목을 잠시 고유한 값으로 붙잡아 둔다 (페이지가 제목을 바꿔도 유지).
+_HOLD_TITLE_JS = """
+(title) => {
+  clearInterval(window.__lmTitleTimer);
+  window.__lmTitle ??= document.title;
+  document.title = title;
+  window.__lmTitleTimer = setInterval(() => { if (document.title !== title) document.title = title; }, 50);
+}
+"""
+
+_RELEASE_TITLE_JS = """
+() => {
+  clearInterval(window.__lmTitleTimer);
+  if (window.__lmTitle !== undefined) { document.title = window.__lmTitle; delete window.__lmTitle; }
+}
+"""
+
 # 로그인 화면 판정: 보이는 비밀번호 입력칸이 있고 <video> 는 없음
 _LOGIN_FORM_JS = """
 () => {
@@ -201,8 +218,12 @@ _LOGIN_FORM_JS = """
 
 class PlaywrightChromeController:
     def __init__(self, profile_dir: Path, login_url_patterns: list[str] | None = None,
-                 nav_timeout_ms: int = 60_000, channel: str | None = "chrome"):
+                 nav_timeout_ms: int = 60_000, channel: str | None = "chrome",
+                 executable: Path | None = None, label: str = "Chrome"):
+        """executable 을 주면 설치된 Chrome(channel) 대신 그 브라우저를 쓴다. label 은 안내 문구에 쓰는 이름."""
         self.channel = channel
+        self.executable = executable
+        self.label = label
         self.profile_dir = Path(profile_dir)
         self.login_patterns = [p.lower() for p in (login_url_patterns or [])]
         self.nav_timeout_ms = nav_timeout_ms
@@ -231,13 +252,14 @@ class PlaywrightChromeController:
             # chromium_sandbox=True: Playwright 기본값은 --no-sandbox 를 붙여 Chrome 보안 격리를 끈다
             # (Chrome 경고 "지원되지 않는 명령줄 플래그(--no-sandbox)"). 로그인한 실제 사이트를 여는 창이므로 반드시 켠다.
             self._ctx = self._pw.chromium.launch_persistent_context(
-                str(self.profile_dir), channel=self.channel or None, headless=False, no_viewport=True,
+                str(self.profile_dir), channel=None if self.executable else self.channel or None,
+                executable_path=str(self.executable) if self.executable else None, headless=False, no_viewport=True,
                 args=args, ignore_default_args=ignore, chromium_sandbox=True,
             )
         except Exception as e:
             self._pw.stop()
             self._pw = None
-            raise RuntimeError("녹화용 Chrome을 시작하지 못했습니다. 이 앱이 두 개 실행 중이거나 녹화용 Chrome 창이 "
+            raise RuntimeError(f"{self.label} 녹화 창을 시작하지 못했습니다. 이 앱이 두 개 실행 중이거나 {self.label} 녹화 창이 "
                                f"따로 남아 있으면 닫은 뒤 다시 시도하세요. ({type(e).__name__})") from None
         self._closed = False
         self._ctx.on("close", lambda *_: setattr(self, "_closed", True))  # 사용자가 Chrome 창을 닫음
@@ -282,7 +304,7 @@ class PlaywrightChromeController:
         final = page.url.lower()
         if final.rstrip("/") != url.lower().rstrip("/") and any(p in final for p in self.login_patterns):
             raise PageAccessError(PageAccessError.LOGIN_REQUIRED,
-                                  "로그인이 필요합니다. 열린 Chrome 창에서 직접 로그인한 뒤 '재개'를 누르세요.")
+                                  f"로그인이 필요합니다. 열린 {self.label} 창에서 직접 로그인한 뒤 '재개'를 누르세요.")
         try:
             page.wait_for_load_state("networkidle", timeout=15_000)
         except Exception:
@@ -293,7 +315,7 @@ class PlaywrightChromeController:
             login_form = False
         if login_form:  # 주소는 그대로인데 로그인 화면만 보이는 사이트 (로그인 화면을 녹화하지 않도록)
             raise PageAccessError(PageAccessError.LOGIN_REQUIRED,
-                                  "로그인 화면이 표시되었습니다. 열린 Chrome 창에서 직접 로그인한 뒤 '재개'를 누르세요.")
+                                  f"로그인 화면이 표시되었습니다. 열린 {self.label} 창에서 직접 로그인한 뒤 '재개'를 누르세요.")
         return page.title()
 
     def find_video(self, timeout: float) -> VideoState | None:
@@ -323,6 +345,65 @@ class PlaywrightChromeController:
             if fullscreen:
                 self._ensure_fullscreen()
 
+    def prepare_window(self, title: str, width: int, height: int) -> dict:
+        """창만 녹화할 준비: 창 모드에서 영상을 페이지 영역에 채우고 창 제목을 title 로 바꾼다.
+
+        전체화면으로 바꾸거나 창을 맨 앞으로 올리지 않는다. 페이지 영역은 녹화 크기(width x height 픽셀)에 맞추되
+        화면보다 크면 비율만 맞춘다. OBS 가 영상 영역만 남길 수 있도록 페이지 영역 크기와 영상 위치(실제 픽셀)를 돌려준다.
+        """
+        page = self._page
+        page.bring_to_front()
+        self._set_window_state("normal")
+        if self._frame is not None:
+            self._frame.evaluate(_PREPARE_JS, False)
+            self._window_filled = True
+            self._fill_video()
+        self._fit_window(width, height)
+        page.evaluate(_HOLD_TITLE_JS, title)
+        m = page.evaluate("() => ({w: innerWidth, h: innerHeight, s: devicePixelRatio})")
+        box = None
+        if self._frame is not None:
+            box = self._frame.evaluate_handle("() => window.__lmVideo").as_element().bounding_box()
+        box = box or {"x": 0, "y": 0, "width": m["w"], "height": m["h"]}
+        s = m["s"]
+        return {"width": m["w"] * s, "height": m["h"] * s,
+                "box": tuple(box[k] * s for k in ("x", "y", "width", "height"))}
+
+    def release_title(self) -> None:
+        self._page.evaluate(_RELEASE_TITLE_JS)
+
+    def _fit_window(self, width: int, height: int) -> None:
+        """페이지 영역이 width x height 픽셀(화면보다 크면 같은 비율로 축소)이 되게 창 크기를 바꾼다."""
+        for _ in range(2):  # 창 테두리·주소창 크기는 바꾼 뒤에 정확해진다
+            b = self._window_bounds()
+            m = self._page.evaluate("() => ({w: innerWidth, h: innerHeight, s: devicePixelRatio, "
+                                    "aw: screen.availWidth, ah: screen.availHeight, "
+                                    "ax: screen.availLeft || 0, ay: screen.availTop || 0})")
+            extra_w, extra_h = b["width"] - m["w"], b["height"] - m["h"]
+            w, h = width / m["s"], height / m["s"]
+            scale = min(1.0, (m["aw"] - extra_w) / w, (m["ah"] - extra_h) / h)
+            new_w, new_h = round(w * scale) + extra_w, round(h * scale) + extra_h
+            left = min(max(b["left"], m["ax"]), m["ax"] + m["aw"] - new_w)
+            top = min(max(b["top"], m["ay"]), m["ay"] + m["ah"] - new_h)
+            cdp = self._ctx.new_cdp_session(self._page)
+            try:
+                window = cdp.send("Browser.getWindowForTarget")["windowId"]
+                cdp.send("Browser.setWindowBounds", {"windowId": window, "bounds": {
+                    "left": int(left), "top": int(top), "width": int(new_w), "height": int(new_h)}})
+            finally:
+                cdp.detach()
+            time.sleep(0.3)
+
+    def _fill_video(self) -> None:
+        """영상과 그 영상을 담은 iframe 들을 페이지 영역 전체로 키운다."""
+        video = self._frame.evaluate_handle("() => window.__lmVideo").as_element()
+        if video is not None:
+            video.evaluate(_FILL_JS)
+        frame = self._frame
+        while frame.parent_frame is not None:
+            frame.frame_element().evaluate(_FILL_JS)
+            frame = frame.parent_frame
+
     def play(self, fullscreen: bool) -> None:
         if self._frame is None:
             raise RuntimeError("재생할 영상이 선택되지 않았습니다")
@@ -346,13 +427,7 @@ class PlaywrightChromeController:
             self._set_window_state("fullscreen")
             self._settle_fullscreen()
             self._filled = True
-            video = self._frame.evaluate_handle("() => window.__lmVideo").as_element()
-            if video is not None:
-                video.evaluate(_FILL_JS)
-            frame = self._frame
-            while frame.parent_frame is not None:  # 영상을 담은 iframe 들도 창 전체로
-                frame.frame_element().evaluate(_FILL_JS)
-                frame = frame.parent_frame
+            self._fill_video()
             log.info("영상 전체화면이 거부되어 Chrome 창 전체화면 + 영상 확대로 대신합니다")
         except Exception as e:
             log.warning("전체화면 대체 실패: %s", type(e).__name__)
@@ -379,14 +454,17 @@ class PlaywrightChromeController:
             time.sleep(1.0)
 
     def _restore_view(self) -> None:
-        if not getattr(self, "_filled", False):
+        filled = getattr(self, "_filled", False)
+        if not filled and not getattr(self, "_window_filled", False):
             return
-        self._filled = False
+        self._filled = self._window_filled = False
         for frame in self._page.frames:
             try:
                 frame.evaluate(_UNFILL_JS)
             except Exception:
                 pass
+        if not filled:
+            return  # 창 녹화: 창 크기를 바꾸면 사용자가 쓰는 화면을 가리므로 그대로 둔다
         try:
             self._set_window_state("normal")
             self._set_window_state("maximized" if IS_WINDOWS else "normal")
@@ -547,6 +625,12 @@ class _SharedChromeHandle:
 
     def prepare_video(self, fullscreen: bool) -> None:
         self._call("prepare_video", fullscreen)
+
+    def prepare_window(self, title: str, width: int, height: int) -> dict:
+        return self._call("prepare_window", title, width, height)
+
+    def release_title(self) -> None:
+        self._call("release_title")
 
     def hold_frame(self) -> None:
         self._call("hold_frame")
