@@ -111,7 +111,7 @@ python -m pytest -q          # 전체 테스트 (UI 스모크 포함, 화면 없
 
 ## 5. 버전과 발행
 
-- 현재 버전은 [`src/lecture_manager/__init__.py`](src/lecture_manager/__init__.py)의 `__version__`(1.0)입니다. 앱 상단 로고 옆에 작게 표시되고, pyproject·실행파일·설치 파일 이름이 모두 이 값을 씁니다. 버전은 요청이 있을 때만 올립니다.
+- 현재 버전은 [`src/lecture_manager/__init__.py`](src/lecture_manager/__init__.py)의 `__version__`입니다. 앱 상단 로고 옆에 작게 표시되고, pyproject·실행파일·설치 파일 이름이 모두 이 값을 씁니다. 발행할 때마다 0.01씩 올립니다(1.0 → 1.01 → 1.02).
 - 발행은 각 OS에서 그 OS의 설치 파일만 GitHub 릴리즈 `v<버전>`에 올립니다 (main을 커밋·푸쉬한 뒤). 릴리즈 전체에 Windows·맥 설치 파일이 각각 최신 1개만 남고, 설치 파일이 없어진 이전 릴리즈는 지웁니다(git 태그는 남김).
   - Windows: `python scripts/build_installer.py --upload` → `LectureAI-<버전>-Windows-Setup.exe` ([Inno Setup 6](https://jrsoftware.org/isinfo.php) 필요: `winget install JRSoftware.InnoSetup`, 스크립트: [packaging/windows](packaging/windows/LectureAI.iss)). `--upload` 없이 실행하면 설치 파일만 만듭니다.
   - 맥: `python3 scripts/release.py` → `LectureAI-<버전>-macOS-arm64.pkg` (Applications에 설치)

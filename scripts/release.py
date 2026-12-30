@@ -8,7 +8,7 @@
    Windows 설치 파일은 Windows 에서 python scripts/build_installer.py --upload 로 따로 발행한다.
    규칙: scripts/publish_common.py (OS 마다 최신 1개만 유지, 빈 릴리즈 삭제, git 태그는 남김).
 
-버전은 src/lecture_manager/__init__.py 의 __version__ 이고, 사용자가 요청할 때만 올린다.
+버전은 src/lecture_manager/__init__.py 의 __version__ 이고, 발행 요청마다 0.01 올린다 (CLAUDE.md '버전').
 """
 
 from __future__ import annotations
