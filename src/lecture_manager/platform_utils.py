@@ -47,8 +47,11 @@ def default_root(home: Path | None = None) -> Path:
     return legacy
 
 
-# '창만 녹화'(F14 C안)는 Windows 의 OBS 창 캡처로만 확인했다. macOS 는 검증 후 지원한다.
-WINDOW_RECORDING_SUPPORTED = IS_WINDOWS
+# '창만 녹화'(F14)를 OBS 창 캡처로 확인한 OS.
+WINDOW_RECORDING_SUPPORTED = IS_WINDOWS or IS_MAC
+# 창 녹화에서 강의 창의 소리만 녹음할 수 있는 OS. macOS 는 소리를 '실행을 시작한 앱' 단위로 나누는데, 이 앱이 연 브라우저의
+# 소리는 OBS 의 창·앱 캡처에 전혀 들어오지 않는다(무음으로 확인). 그래서 macOS 에서는 전체 소리를 녹음하고 그렇게 안내한다.
+WINDOW_SOUND_ISOLATED = IS_WINDOWS
 
 
 def find_executable(name: str) -> str | None:
@@ -158,6 +161,62 @@ def _display_uuids(main_only: bool) -> list[str] | None:
         return out
     except Exception as e:
         log.warning("모니터 UUID 를 읽지 못했습니다: %s", type(e).__name__)
+        return None
+
+
+def window_state(window_id: int) -> str | None:
+    """macOS: 창의 상태 "open"(가려졌거나 다른 Space 에 있어도 open) / "hidden"(⌘H 로 숨긴 앱) / "closed". 모르면 None.
+
+    macOS 의 OBS 창 캡처는 앱을 숨기거나 창을 최소화하면 마지막 화면에 멈춘 채 아무 표시도 하지 않아 직접 확인해야 한다.
+    (최소화는 다른 Space 에 있는 창과 구분되지 않으므로 여기서는 알 수 없다 → 브라우저에 물어본다)
+    """
+    if not IS_MAC:
+        return None
+    try:
+        import ctypes
+
+        ptr = ctypes.c_void_p
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        objc = ctypes.CDLL("/usr/lib/libobjc.dylib")
+        ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+        cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        cg.CGWindowListCopyWindowInfo.restype = ptr
+        cf.CFArrayGetCount.argtypes, cf.CFArrayGetCount.restype = [ptr], ctypes.c_long
+        cf.CFArrayGetValueAtIndex.argtypes, cf.CFArrayGetValueAtIndex.restype = [ptr, ctypes.c_long], ptr
+        cf.CFDictionaryGetValue.argtypes, cf.CFDictionaryGetValue.restype = [ptr, ptr], ptr
+        cf.CFNumberGetValue.argtypes, cf.CFNumberGetValue.restype = [ptr, ctypes.c_long, ptr], ctypes.c_bool
+        cf.CFRelease.argtypes = [ptr]
+        objc.objc_getClass.argtypes, objc.objc_getClass.restype = [ctypes.c_char_p], ptr
+        objc.sel_registerName.argtypes, objc.sel_registerName.restype = [ctypes.c_char_p], ptr
+        objc.objc_autoreleasePoolPush.restype = ptr
+        objc.objc_autoreleasePoolPop.argtypes = [ptr]
+        send_pid = ctypes.CFUNCTYPE(ptr, ptr, ptr, ctypes.c_int)(("objc_msgSend", objc))
+        send_bool = ctypes.CFUNCTYPE(ctypes.c_bool, ptr, ptr)(("objc_msgSend", objc))
+
+        info = cg.CGWindowListCopyWindowInfo(1 << 3, int(window_id))  # kCGWindowListOptionIncludingWindow
+        if not info:
+            return None
+        try:
+            if not cf.CFArrayGetCount(info):
+                return "closed"
+            number = cf.CFDictionaryGetValue(cf.CFArrayGetValueAtIndex(info, 0), ptr.in_dll(cg, "kCGWindowOwnerPID"))
+            pid = ctypes.c_int32(0)
+            if not number or not cf.CFNumberGetValue(number, 3, ctypes.byref(pid)):  # kCFNumberSInt32Type
+                return None
+        finally:
+            cf.CFRelease(info)
+        pool = objc.objc_autoreleasePoolPush()
+        try:
+            app = send_pid(objc.objc_getClass(b"NSRunningApplication"),
+                           objc.sel_registerName(b"runningApplicationWithProcessIdentifier:"), pid.value)
+            if not app:
+                return None
+            return "hidden" if send_bool(app, objc.sel_registerName(b"isHidden")) else "open"
+        finally:
+            objc.objc_autoreleasePoolPop(pool)
+    except Exception as e:
+        log.warning("창 상태를 읽지 못했습니다: %s", type(e).__name__)
         return None
 
 

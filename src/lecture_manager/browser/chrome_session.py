@@ -372,6 +372,9 @@ class PlaywrightChromeController:
     def release_title(self) -> None:
         self._page.evaluate(_RELEASE_TITLE_JS)
 
+    def window_minimized(self) -> bool:
+        return self._window_bounds().get("windowState") == "minimized"
+
     def _fit_window(self, width: int, height: int) -> None:
         """페이지 영역이 width x height 픽셀(화면보다 크면 같은 비율로 축소)이 되게 창 크기를 바꾼다."""
         for _ in range(2):  # 창 테두리·주소창 크기는 바꾼 뒤에 정확해진다
@@ -631,6 +634,9 @@ class _SharedChromeHandle:
 
     def release_title(self) -> None:
         self._call("release_title")
+
+    def window_minimized(self) -> bool:
+        return self._call("window_minimized")
 
     def hold_frame(self) -> None:
         self._call("hold_frame")

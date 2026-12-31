@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Protocol
 
-from lecture_manager.platform_utils import WINDOW_RECORDING_SUPPORTED, active_display_uuids, main_display_uuid
+from lecture_manager.platform_utils import WINDOW_RECORDING_SUPPORTED, active_display_uuids, main_display_uuid, window_state
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +27,12 @@ WINDOW_CAPTURE_KIND = "window_capture"
 # 그 창의 프로그램이 내는 소리만 녹음한다. 이때 OBS 전역 입력(데스크톱 오디오·마이크)은 녹화 동안만 음소거한다.
 WINDOW_AUDIO_SOURCE = "LectureAI 창 소리"
 WINDOW_AUDIO_KIND = "wasapi_process_output_capture"
+# macOS: 화면 캡처 소스가 창 캡처도 한다(type 1). 소리는 창별로 나눌 수 없어 전체 소리를 녹음한다 (WINDOW_SOUND_ISOLATED).
+# 캡처가 멈춘 소스를 다시 쓰지 않도록 두 소스를 강의마다 새로 만들고, 끝나면 지워 창 캡처를 멈춘다.
+# 주의: 소리 소스의 앱 목록("application")을 요청하면 OBS 가 강제 종료된다 (빈 값이 있는 목록).
+MAC_WINDOW_KIND, MAC_AUDIO_KIND = "screen_capture", "sck_audio_capture"
+_MAC_WINDOW_SETTINGS = {"type": 1, "window": 0, "show_cursor": False}
+WINDOW_STREAM = "LectureAI 창 캡처"  # 창은 그대로인데 캡처만 끊긴 경우 (원격 연결 변경 등) → 다시 녹화하면 된다
 # 음소거한 입력 이름을 OBS 에 적어 둔다. 앱이 갑자기 꺼져도 다음 수집을 시작할 때 되돌리기 위함.
 _MUTED_REALM, _MUTED_SLOT = "OBS_WEBSOCKET_DATA_REALM_GLOBAL", "lectureai_muted_inputs"
 # method 2 = Windows Graphics Capture: 다른 창에 가려져도 그 창의 화면만 받는다.
@@ -109,6 +115,7 @@ class ObsWebsocketRecorder:
         self._window_mode = False           # select_window 로 고른 창을 녹화하는 중
         self._scene_before: str | None = None  # 창 녹화가 끝나면 돌아갈 장면
         self.window_audio_isolated = False  # 창 녹화에서 다른 앱의 소리를 뺐는지
+        self._mac_window: int | None = None  # macOS 에서 녹화하는 창 번호
 
     def connect(self) -> str:
         try:
@@ -297,21 +304,27 @@ class ObsWebsocketRecorder:
         """
         c = self._require()
         if not WINDOW_RECORDING_SUPPORTED or self.host.strip().lower() not in _LOCAL_HOSTS:
-            raise ObsUnavailableError("창 녹화는 Windows 에서 이 PC 의 OBS 를 쓸 때만 지원합니다. "
+            raise ObsUnavailableError("창 녹화는 Windows 와 macOS 에서 이 컴퓨터의 OBS 를 쓸 때만 지원합니다. "
                                       "설정에서 녹화 방식을 '모니터 전체 녹화'로 바꾸세요.")
         if self.is_recording():
             raise ObsUnavailableError("OBS가 이미 녹화 중입니다. 다른 녹화를 먼저 종료하세요.")
         kinds = set(c.get_input_kind_list(True).input_kinds)
-        if WINDOW_CAPTURE_KIND not in kinds:
+        mac = MAC_WINDOW_KIND in kinds
+        if not mac and WINDOW_CAPTURE_KIND not in kinds:
             raise ObsUnavailableError("이 OBS에서 창 캡처 소스를 찾지 못했습니다.")
         if WINDOW_SCENE not in [s["sceneName"] for s in c.get_scene_list().scenes]:
             c.create_scene(WINDOW_SCENE)
         inputs = {i["inputName"]: i["inputKind"] for i in c.get_input_list().inputs}
         present = {i["sourceName"] for i in c.get_scene_item_list(WINDOW_SCENE).scene_items}
-        if WINDOW_SOURCE not in present:
+        isolate = not mac and WINDOW_AUDIO_KIND in kinds
+        if mac:
+            self._new_input(WINDOW_SOURCE, MAC_WINDOW_KIND, _MAC_WINDOW_SETTINGS, WINDOW_SOURCE in inputs)
+            c.set_input_mute(WINDOW_SOURCE, True)  # 창 소리가 들어오는 환경이면 전체 소리와 겹쳐 두 번 녹음된다
+            if MAC_AUDIO_KIND in kinds and not c.get_special_inputs().desktop1:
+                self._new_input(WINDOW_AUDIO_SOURCE, MAC_AUDIO_KIND, {"type": 0}, WINDOW_AUDIO_SOURCE in inputs)
+        elif WINDOW_SOURCE not in present:
             self._add_source(c, WINDOW_SCENE, WINDOW_SOURCE, WINDOW_CAPTURE_KIND, inputs)
-        isolate = WINDOW_AUDIO_KIND in kinds
-        if not isolate and not c.get_special_inputs().desktop1 and AUDIO_SOURCE not in present:
+        if not mac and not isolate and not c.get_special_inputs().desktop1 and AUDIO_SOURCE not in present:
             audio_kind = next((k for k in DESKTOP_AUDIO_KINDS if k in kinds), None)
             if audio_kind:
                 self._add_source(c, WINDOW_SCENE, AUDIO_SOURCE, audio_kind, inputs)
@@ -321,12 +334,14 @@ class ObsWebsocketRecorder:
             self._scene_before = current
             c.set_current_program_scene(WINDOW_SCENE)
         self._window_mode = True
+        self._mac_window = 0 if mac else None  # 창을 잡으면 창 번호로 바뀐다
 
         deadline = time.monotonic() + WINDOW_WAIT_SECONDS
-        # 이전에 잡은 창을 먼저 놓아야 아래에서 읽는 크기가 새로 잡은 창의 것임을 알 수 있다
-        c.set_input_settings(WINDOW_SOURCE, {**_WINDOW_SETTINGS, "window": ""}, True)
-        while self._window_size()[0] and time.monotonic() < deadline:
-            time.sleep(0.1)
+        settings = _MAC_WINDOW_SETTINGS if mac else _WINDOW_SETTINGS
+        if not mac:  # 이전에 잡은 창을 먼저 놓아야 아래에서 읽는 크기가 새로 잡은 창의 것임을 알 수 있다
+            c.set_input_settings(WINDOW_SOURCE, {**_WINDOW_SETTINGS, "window": ""}, True)
+            while self._window_size()[0] and time.monotonic() < deadline:
+                time.sleep(0.1)
         chosen = None
         last = (0, 0)
         while time.monotonic() < deadline:
@@ -334,7 +349,7 @@ class ObsWebsocketRecorder:
                 items = c.get_input_properties_list_property_items(WINDOW_SOURCE, "window").property_items
                 chosen = next((i["itemValue"] for i in items if title in i["itemName"]), None)
                 if chosen:
-                    c.set_input_settings(WINDOW_SOURCE, {**_WINDOW_SETTINGS, "window": chosen}, True)
+                    c.set_input_settings(WINDOW_SOURCE, {**settings, "window": chosen}, True)
             else:
                 size = self._window_size()
                 if size == last and size[0] >= view["width"] - 2 and size[1] >= view["height"] - 2:
@@ -343,13 +358,14 @@ class ObsWebsocketRecorder:
             time.sleep(0.15)
         else:
             raise ObsCaptureLost("OBS가 강의 창을 잡지 못해 녹화하지 않았습니다. "
-                                 "강의 창이 최소화되지 않았는지 확인한 뒤 '재개'를 누르세요.")
+                                 "강의 창을 최소화하거나 숨기지 않았는지 확인한 뒤 '재개'를 누르세요.")
+        self._mac_window = int(chosen) if mac else None
         cw, ch = self.canvas_size()
         c.set_scene_item_transform(WINDOW_SCENE, self._window_item(), {
             "positionX": 0.0, "positionY": 0.0, "alignment": 5, "rotation": 0.0, "scaleX": 1.0, "scaleY": 1.0,
             "boundsType": "OBS_BOUNDS_SCALE_INNER", "boundsAlignment": 0,
             "boundsWidth": float(cw), "boundsHeight": float(ch), **window_crop(*last, view)})
-        settle = 0.0
+        settle = 1.0 if mac else 0.0  # 방금 만든 소리 캡처가 시작될 시간
         if isolate:
             self._capture_window_audio(chosen, WINDOW_AUDIO_SOURCE in inputs)
             self._mute_globals()
@@ -375,13 +391,16 @@ class ObsWebsocketRecorder:
     def _capture_window_audio(self, window: str, exists: bool) -> None:
         """창 소리 소스를 창마다 새로 만든다. 있던 소스의 창만 바꾸면 OBS 가 몇 초 뒤에야 다시 찾는데,
         그때는 제목이 이미 되돌아가 있어 소리가 전혀 녹음되지 않는다."""
+        self._new_input(WINDOW_AUDIO_SOURCE, WINDOW_AUDIO_KIND, {"window": window, "priority": 1}, exists)
+
+    def _new_input(self, name: str, kind: str, settings: dict, exists: bool) -> None:
         c = self._require()
         if exists:
-            c.remove_input(WINDOW_AUDIO_SOURCE)
+            c.remove_input(name)
         deadline = time.monotonic() + 3
         while True:
             try:
-                c.create_input(WINDOW_SCENE, WINDOW_AUDIO_SOURCE, WINDOW_AUDIO_KIND, {"window": window, "priority": 1}, True)
+                c.create_input(WINDOW_SCENE, name, kind, settings, True)
                 return
             except Exception:  # 지운 소스가 OBS 에서 사라지기까지 잠깐 걸린다
                 if time.monotonic() > deadline:
@@ -434,6 +453,13 @@ class ObsWebsocketRecorder:
             self._leave_window_scene(scene)
         except Exception as e:
             log.warning("OBS 원래 장면 복원 실패: %s", type(e).__name__)
+        if self._mac_window is not None:
+            self._mac_window = None
+            for name in (WINDOW_SOURCE, WINDOW_AUDIO_SOURCE):
+                try:
+                    self._require().remove_input(name)
+                except Exception:  # 소리 소스는 없을 수 있다
+                    pass
 
     def _leave_window_scene(self, scene: str | None = None) -> bool:
         """현재 장면이 창 녹화 장면이면 scene(없으면 모니터 녹화 장면)으로 바꾼다. 갈 곳이 없으면 False."""
@@ -455,6 +481,8 @@ class ObsWebsocketRecorder:
         눌리면 캡처가 멈춰 있던 것 (정상일 때는 버튼이 비활성이라 눌리지 않는다).
         """
         c = self._require()
+        if self._mac_window is not None:
+            return self._mac_window_problems(c)
         if self._window_mode:
             return [] if self._window_size()[0] else [WINDOW_SOURCE]
         scene = scene or self.scene or c.get_current_program_scene().current_program_scene_name
@@ -476,6 +504,15 @@ class ObsWebsocketRecorder:
             if self._capture_failed(c, name):
                 self._known_dead.add(name)
                 dead.append(name)
+        return dead
+
+    def _mac_window_problems(self, c) -> list[str]:
+        state = window_state(self._mac_window)
+        if state in ("hidden", "closed"):
+            return [WINDOW_SOURCE]
+        dead = [WINDOW_STREAM] if self._capture_failed(c, WINDOW_SOURCE) else []
+        if self._capture_failed(c, WINDOW_AUDIO_SOURCE):
+            dead.append(WINDOW_AUDIO_SOURCE)
         return dead
 
     @staticmethod

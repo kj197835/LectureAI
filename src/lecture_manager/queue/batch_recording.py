@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Callable
 
 from lecture_manager.acquisition.obs_capture import (
-    ObsCaptureLost, ObsNotInstalledError, ObsStateUnknown, ObsUnavailableError, Recorder,
+    WINDOW_SOURCE, ObsCaptureLost, ObsNotInstalledError, ObsStateUnknown, ObsUnavailableError, Recorder,
 )
 from lecture_manager.acquisition.public_download import (
     DownloadCancelledByUser, Downloader, DownloadProbeError, YtDlpDownloader,
@@ -42,7 +42,7 @@ from lecture_manager.acquisition.public_download import (
 from lecture_manager.browser.chrome_session import BrowserController, PageAccessError, VideoState
 from lecture_manager.config import AppSettings
 from lecture_manager.domain.models import AcquireMethod, BatchOptions, EndDetection, Job, JobStatus, Lecture, RecordMode, RUNNABLE_STATUSES
-from lecture_manager.platform_utils import keep_awake
+from lecture_manager.platform_utils import IS_MAC, keep_awake
 from lecture_manager.media.probe import MediaInfo, MediaValidationError, is_silent, probe_media, sha256_file
 from lecture_manager.storage.db import Database
 from lecture_manager.storage.paths import (
@@ -551,7 +551,7 @@ class BatchRecordingRunner:
         finally:
             self.browser.release_title()
         if not self.recorder.window_audio_isolated:
-            self._log(f"{tag}: 이 PC에서는 소리를 분리할 수 없어 다른 앱의 소리도 함께 녹음됩니다")
+            self._log(f"{tag}: 이 컴퓨터에서는 소리를 분리할 수 없어 다른 앱의 소리도 함께 녹음됩니다")
 
     def _ensure_capture(self, tag: str) -> None:
         """녹화 직전에 OBS 화면·소리 캡처가 살아 있는지 확인한다. 살리지 못하면 대기열을 멈추고 사용자에게 알린다
@@ -579,11 +579,14 @@ class BatchRecordingRunner:
         self._next_capture_check = now + (WINDOW_CHECK_SECONDS if self._window_mode else CAPTURE_CHECK_SECONDS)
         try:
             dead = watch()
+            if IS_MAC and self._window_mode and not dead and self.browser.window_minimized():
+                dead = [WINDOW_SOURCE]  # macOS 의 OBS 는 최소화된 창을 알려 주지 않는다
         except Exception as e:
             log.warning("OBS 캡처 상태 확인 실패: %s", type(e).__name__)
             return
-        if dead and self._window_mode:
-            raise _NeedsUser(f"녹화 중 {self._browser_name} 창이 최소화되거나 닫혀 녹화를 멈췄습니다. 창을 최소화하지 말고 "
+        if WINDOW_SOURCE in dead:
+            hidden = "최소화·숨김 상태가 되거나" if IS_MAC else "최소화되거나"
+            raise _NeedsUser(f"녹화 중 {self._browser_name} 창이 {hidden} 닫혀 녹화를 멈췄습니다. 창을 최소화하지 말고 "
                              "'재개'를 누르면 이 강의를 처음부터 다시 녹화합니다. (다른 창으로 가리는 것은 괜찮습니다)")
         if dead:
             raise _Retryable(f"녹화 중 OBS '{', '.join(dead)}' 캡처가 끊겼습니다 (원격 연결 변경 등). 처음부터 다시 녹화합니다")

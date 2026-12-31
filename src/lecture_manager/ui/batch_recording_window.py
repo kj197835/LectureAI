@@ -27,7 +27,7 @@ from lecture_manager.app_context import AppContext
 from lecture_manager.browser import chromium
 from lecture_manager.browser.chrome_session import SharedChrome
 from lecture_manager.domain.models import RUNNABLE_STATUSES, TERMINAL_STATUSES, AcquireMethod, BatchOptions, EndDetection, Job, JobStatus, RecordMode
-from lecture_manager.platform_utils import WINDOW_RECORDING_SUPPORTED
+from lecture_manager.platform_utils import IS_MAC, WINDOW_RECORDING_SUPPORTED, WINDOW_SOUND_ISOLATED
 from lecture_manager.queue.batch_recording import BatchCallbacks, BatchRecordingRunner
 from lecture_manager.queue.url_list import parse_duration, parse_url_list
 from lecture_manager.storage.db import domain_of
@@ -730,8 +730,8 @@ class BatchRecordingWindow(QMainWindow):
         modes.addWidget(QLabel("녹화 방식", objectName="current"))
         self.screen_card = RecordingCard("모니터 전체 녹화", "기본",
             "Chrome에서 강의를 재생하고 모니터 전체를 녹화합니다. 화면에 뜨는 알림과 다른 창도 함께 찍힙니다.")
-        self.window_card = RecordingCard("Chrome 창의 영상만 녹화", "Windows", "")
-        self.browser_card = RecordingCard("전용 브라우저로 녹화", "Windows", "")
+        self.window_card = RecordingCard("Chrome 창의 영상만 녹화", "Windows · Mac", "")
+        self.browser_card = RecordingCard("전용 브라우저로 녹화", "Windows · Mac", "")
         self.record_modes = {RecordMode.SCREEN: self.screen_card.radio,
                              RecordMode.WINDOW: self.window_card.radio,
                              RecordMode.BROWSER: self.browser_card.radio}
@@ -829,13 +829,14 @@ class BatchRecordingWindow(QMainWindow):
         records = method in (AcquireMethod.AUTO, AcquireMethod.RECORD)
         local = self.ctx.settings.obs_host.strip().lower() in LOCAL_HOSTS
         self.screen_card.setEnabled(records)
-        blocked = ("Windows에서만 사용할 수 있습니다. 모니터 전체 녹화를 선택하세요." if not WINDOW_RECORDING_SUPPORTED else
-                   "이 PC에서 실행 중인 OBS에 연결해야 합니다. 아래 OBS 연결 도우미에서 확인하세요." if not local else "")
+        blocked = ("Windows와 Mac에서만 사용할 수 있습니다. 모니터 전체 녹화를 선택하세요." if not WINDOW_RECORDING_SUPPORTED else
+                   "이 컴퓨터에서 실행 중인 OBS에 연결해야 합니다. 아래 OBS 연결 도우미에서 확인하세요." if not local else "")
         dedicated = "Chrome 없이 전용 브라우저 창의 영상만 녹화합니다. 로그인도 따로 저장됩니다."
         if not blocked and not self._dedicated_installed():
             dedicated = f"Chrome 없이 전용 브라우저 창의 영상만 녹화합니다. 처음 한 번 약 {chromium.DOWNLOAD_MB}MB를 내려받습니다."
         for card, text in (
-                (self.window_card, "전체 화면 없이 영상 영역만 녹화합니다. 다른 창으로 가려도 되지만 Chrome을 최소화하면 녹화가 멈춥니다."),
+                (self.window_card, "전체 화면 없이 영상 영역만 녹화합니다. 다른 창으로 가려도 되지만 Chrome을 "
+                                   + ("최소화하거나 숨기면(⌘H)" if IS_MAC else "최소화하면") + " 녹화가 멈춥니다."),
                 (self.browser_card, dedicated)):
             card.setEnabled(records and not blocked)
             card.describe(blocked or text)
@@ -846,7 +847,8 @@ class BatchRecordingWindow(QMainWindow):
         self.fullscreen.setEnabled(records and screen)
         available = screen or not blocked
         self.audio_hint.setText("녹화 중에는 다른 앱의 소리도 함께 녹음될 수 있습니다." if screen else
-                                "강의 창의 소리만 녹음합니다. 녹화하는 동안 OBS의 데스크톱 오디오와 마이크는 음소거됩니다.")
+                                "강의 창의 소리만 녹음합니다. 녹화하는 동안 OBS의 데스크톱 오디오와 마이크는 음소거됩니다." if WINDOW_SOUND_ISOLATED else
+                                "화면은 강의 창만 녹화하지만 소리는 Mac 전체 소리가 녹음됩니다. 녹화 중에는 다른 앱의 소리를 꺼 두세요.")
         self.login_button.setText(f"{self._browser_label()} 로그인")
         self.apply_settings.setEnabled(not records or available)
         self.window_hint.setVisible(not screen)

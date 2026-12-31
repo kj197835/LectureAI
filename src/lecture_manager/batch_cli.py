@@ -71,8 +71,8 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--attempts", type=int, default=2)
     run.add_argument("--no-fullscreen", action="store_true")
     run.add_argument("--record-mode", choices=[m.value for m in RecordMode], default="screen",
-                     help="screen=모니터 전체 / window=Chrome 창만 (Windows) / "
-                          "browser=전용 브라우저 창만 (Windows, 먼저 install-browser)")
+                     help="screen=모니터 전체 / window=Chrome 창만 (Windows·macOS) / "
+                          "browser=전용 브라우저 창만 (Windows·macOS, 먼저 install-browser)")
     run.add_argument("--dry-run", action="store_true", help="목록 해석 결과만 출력")
 
     sub.add_parser("resume", help="마지막 배치의 남은 항목 이어서 실행")

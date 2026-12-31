@@ -1,6 +1,7 @@
 """F14 녹화 방식: 현재 방식(모니터 전체)과 C안(Chrome 창만)."""
 
 import os
+import sys
 from dataclasses import replace
 from types import SimpleNamespace as NS
 
@@ -207,6 +208,88 @@ def test_screen_mode_never_records_a_leftover_window_scene(obs):
     assert not c.recording
 
 
+# ---- macOS -----------------------------------------------------------------
+class FakeMacObs(FakeObs):
+    """macOS OBS: 화면 캡처 소스가 창도 잡는다. 최소화해도 크기가 그대로이고, 멈추면 '다시 시작' 버튼만 눌린다."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.muted, self.stopped, self.special = {}, set(), None
+
+    def get_input_kind_list(self, _): return NS(input_kinds=["screen_capture", "sck_audio_capture", "window_capture"])
+    def get_special_inputs(self): return NS(desktop1=self.special)
+
+    def create_input(self, scene, name, kind, settings, enabled):
+        super().create_input(scene, name, kind, settings, enabled)
+        self.stopped.discard(name)
+
+    def get_input_properties_list_property_items(self, name, prop):
+        assert (name, prop) == (WINDOW_SOURCE, "window")  # 다른 목록을 요청하면 OBS 가 강제 종료된다
+        return NS(property_items=[{"itemName": " ", "itemValue": 0}] + [
+            {"itemName": f"[Google Chrome] {t}", "itemValue": i} for i, t in enumerate(self.titles, 101)])
+
+    def press_input_properties_button(self, name, button):
+        if name not in self.stopped:
+            raise RuntimeError("disabled")
+
+
+@pytest.fixture
+def mac(obs, monkeypatch):
+    def make(state="open", **kw):
+        rec, _ = obs()
+        rec._client = FakeMacObs(**kw)
+        shown = NS(state=state)
+        monkeypatch.setattr(M, "window_state", lambda window: shown.state if window == 101 else None)
+        return rec, rec._client, shown
+    return make
+
+
+def test_mac_records_the_window_with_all_sound(mac):
+    rec, c, _ = mac()
+    rec.select_window("LectureAI-abc", VIEW)
+    assert c.current == WINDOW_SCENE and c.settings == {"type": 1, "window": 101, "show_cursor": False}
+    assert c.inputs == {WINDOW_SOURCE: "screen_capture", M.WINDOW_AUDIO_SOURCE: "sck_audio_capture"}
+    assert c.per_input[M.WINDOW_AUDIO_SOURCE] == {"type": 0}
+    assert not rec.window_audio_isolated and c.muted == {WINDOW_SOURCE: True}  # 소리가 두 번 녹음되지 않는다
+    assert c.transform["cropTop"] == 132 and rec.capture_problems() == []
+    rec.select_window("LectureAI-abc", VIEW)  # 다음 강의
+    rec.release_window()
+    assert c.current == "내 장면" and not c.inputs  # 끝나면 창 캡처를 남기지 않는다
+
+
+def test_mac_keeps_the_users_own_desktop_sound(mac):
+    rec, c, _ = mac()
+    c.special = "BlackHole"
+    rec.select_window("LectureAI-abc", VIEW)
+    assert list(c.inputs) == [WINDOW_SOURCE]
+
+
+def test_mac_tells_a_lost_window_from_a_broken_capture(mac):
+    rec, c, window = mac()
+    rec.select_window("LectureAI-abc", VIEW)
+    for window.state in ("hidden", "closed"):
+        assert rec.capture_problems() == [WINDOW_SOURCE]
+    window.state = "open"
+    c.stopped = {WINDOW_SOURCE}
+    assert rec.capture_problems() == [M.WINDOW_STREAM]
+    c.stopped = {M.WINDOW_AUDIO_SOURCE}
+    assert rec.capture_problems() == [M.WINDOW_AUDIO_SOURCE]
+
+
+def test_mac_missing_window_leaves_nothing_behind(mac):
+    rec, c, _ = mac(titles=("다른 창",))
+    with pytest.raises(ObsCaptureLost):
+        rec.select_window("LectureAI-abc", VIEW)
+    rec.release_window()
+    assert c.current == "내 장면" and not c.inputs
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS 전용")
+def test_window_state_reads_real_windows():
+    from lecture_manager.platform_utils import window_state
+    assert window_state(0x7FFFFFFF) == "closed"
+
+
 # ---- 실행기 --------------------------------------------------------------
 class WindowRecorder(FakeRecorder):
     def __init__(self, out_dir):
@@ -228,10 +311,11 @@ class WindowRecorder(FakeRecorder):
 class WindowBrowser(FakeBrowser):
     def __init__(self, **kw):
         super().__init__(**kw)
-        self.calls = []
+        self.calls, self.minimized = [], False
 
     def prepare_video(self, fullscreen): self.calls.append(("prepare_video", fullscreen))
     def release_title(self): self.calls.append("release_title")
+    def window_minimized(self): return self.minimized
     def play(self, fullscreen): self.calls.append(("play", fullscreen))
 
     def prepare_window(self, title, w, h):
@@ -274,6 +358,34 @@ def test_lost_window_pauses_then_resumes(env, when):
     [job] = env[1].batch_jobs(batch_id)
     assert len(messages) == 1 and job.status == JobStatus.COMPLETED
     assert len(env[1].assets_for_lecture(job.lecture_id)) == 1
+
+
+def test_minimized_window_pauses_on_mac(env, monkeypatch):
+    """macOS 의 OBS 는 최소화된 창을 알려 주지 않으므로 브라우저에 물어본다."""
+    from lecture_manager.queue import batch_recording as R
+    monkeypatch.setattr(R, "IS_MAC", True)
+    browser, rec, messages = WindowBrowser(), WindowRecorder(env[3]), []
+    browser.on_state = lambda b: setattr(b, "minimized", not messages)
+
+    def attention(msg):
+        messages.append(msg)
+        browser.minimized = False
+        runner.resume()
+    runner, batch_id, _ = run(env, [U1], browser, WINDOW, BatchCallbacks(on_attention=attention), recorder=rec)
+    runner.run()
+    assert len(messages) == 1 and "숨김" in messages[0]
+    assert env[1].batch_jobs(batch_id)[0].status == JobStatus.COMPLETED
+
+
+def test_broken_capture_is_recorded_again_without_asking(env):
+    """창은 그대로인데 캡처만 끊기면 (원격 연결 변경 등) 사용자를 기다리지 않고 다시 녹화한다."""
+    from lecture_manager.acquisition.obs_capture import WINDOW_STREAM
+    browser, rec, messages = WindowBrowser(), WindowRecorder(env[3]), []
+    rec.capture_problems = lambda: [WINDOW_STREAM] if rec.starts == 1 else []
+    runner, batch_id, _ = run(env, [U1], browser, WINDOW, BatchCallbacks(on_attention=messages.append), recorder=rec)
+    runner.run()
+    assert rec.starts == 2 and not messages
+    assert env[1].batch_jobs(batch_id)[0].status == JobStatus.COMPLETED
 
 
 # ---- 설정 화면 -----------------------------------------------------------
